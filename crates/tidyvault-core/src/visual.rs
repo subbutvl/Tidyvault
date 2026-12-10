@@ -9,7 +9,7 @@
 //! turned each of the eight ways ([`Fingerprint::turned`]). Heavily cropped copies are not.
 
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 /// Bump when the way fingerprints are made changes, so cached ones are made again.
@@ -77,9 +77,9 @@ pub fn fingerprint_file(path: &Path) -> Option<Fingerprint> {
     if size > MAX_PICTURE_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(size as usize);
-    File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-    fingerprint_bytes(&bytes, &ext_of(&name))
+    // Read straight from the file: several pictures are read at once, so whole files are
+    // not held in memory.
+    fingerprint_from(|| File::open(path).ok().map(BufReader::new), &ext_of(&name))
 }
 
 /// Fingerprint of a comic's cover: the first picture in a CBZ, in page order.
@@ -108,13 +108,23 @@ pub fn fingerprint_cbz_cover(path: &Path) -> Option<Fingerprint> {
 
 /// Fingerprint of a picture held in memory; `ext` is its lower-case extension.
 pub fn fingerprint_bytes(bytes: &[u8], ext: &str) -> Option<Fingerprint> {
+    fingerprint_from(|| Some(Cursor::new(bytes)), ext)
+}
+
+/// Fingerprint of a picture read from `open()`, which is called once for the pixels and once
+/// for the EXIF orientation.
+fn fingerprint_from<R, F>(open: F, ext: &str) -> Option<Fingerprint>
+where
+    R: BufRead + Seek,
+    F: Fn() -> Option<R>,
+{
     let (grey, w, h, full_w, full_h) = if ext == "jpg" || ext == "jpeg" {
-        decode_jpeg(bytes)?
+        decode_jpeg(open()?)?
     } else {
-        decode_other(bytes, ext)?
+        decode_other(open()?, ext)?
     };
     let thumb = thumb_of(&grey, w as usize, h as usize)?;
-    let k = turn_for_orientation(exif_orientation(bytes));
+    let k = turn_for_orientation(open().map(exif_orientation).unwrap_or(1));
     let thumb = turn(&thumb, k);
     let (width, height) = if turn_swaps_sides(k) {
         (full_h, full_w)
@@ -132,7 +142,7 @@ pub fn fingerprint_bytes(bytes: &[u8], ext: &str) -> Option<Fingerprint> {
 /// Grey values, decoded size, and the picture's full size.
 type Decoded = (Vec<f32>, u32, u32, u32, u32);
 
-fn decode_other(bytes: &[u8], ext: &str) -> Option<Decoded> {
+fn decode_other<R: BufRead + Seek>(source: R, ext: &str) -> Option<Decoded> {
     let format = match ext {
         "png" => image::ImageFormat::Png,
         "gif" => image::ImageFormat::Gif,
@@ -141,7 +151,7 @@ fn decode_other(bytes: &[u8], ext: &str) -> Option<Decoded> {
         "tif" | "tiff" => image::ImageFormat::Tiff,
         _ => return None,
     };
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut reader = image::ImageReader::with_format(source, format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -162,8 +172,8 @@ fn decode_other(bytes: &[u8], ext: &str) -> Option<Decoded> {
 }
 
 /// JPEG: decoded at 1/8 size where possible, which is many times faster for photos.
-fn decode_jpeg(bytes: &[u8]) -> Option<Decoded> {
-    let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+fn decode_jpeg<R: BufRead>(source: R) -> Option<Decoded> {
+    let mut dec = jpeg_decoder::Decoder::new(source);
     dec.read_info().ok()?;
     let info = dec.info()?;
     let (w, h) = (info.width as u32, info.height as u32);
@@ -201,9 +211,9 @@ fn luma(r: u8, g: u8, b: u8) -> f32 {
 }
 
 /// EXIF orientation (1–8), 1 when the picture doesn't say.
-fn exif_orientation(bytes: &[u8]) -> u32 {
+fn exif_orientation<R: BufRead + Seek>(mut source: R) -> u32 {
     exif::Reader::new()
-        .read_from_container(&mut Cursor::new(bytes))
+        .read_from_container(&mut source)
         .ok()
         .and_then(|e| {
             e.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
