@@ -6,6 +6,7 @@ pub mod cache;
 pub mod fileid;
 pub mod filters;
 pub mod hash;
+pub mod history;
 pub mod model;
 pub mod scan;
 

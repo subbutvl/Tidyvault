@@ -80,3 +80,21 @@ export interface CacheStats {
   totalBytes: number;
   hashedFiles: number;
 }
+
+export type ActionKind = "recycle" | "hardlink";
+
+export interface HistoryItem {
+  id: number;
+  ts: number;
+  kind: ActionKind;
+  path: string;
+  otherPath: string | null;
+  size: number;
+  undone: boolean;
+}
+
+export interface HistoryBatch {
+  batchId: number;
+  ts: number;
+  items: HistoryItem[];
+}

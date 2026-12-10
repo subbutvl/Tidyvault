@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { DuplicateGroup, FileEntry } from "../types";
 import {
+  applyLinks,
   autoSelect,
+  buildLinkRequests,
   buildRemoveRequests,
   isInFolder,
   pickKeeper,
@@ -105,5 +107,28 @@ describe("reclaimableBytes / withoutPaths", () => {
   it("drops groups that are no longer duplicates", () => {
     expect(withoutPaths([g], new Set(["D:\\Books\\Sorted\\Dune.epub"]))[0].files).toHaveLength(2);
     expect(withoutPaths([g], new Set(["D:\\Books\\Sorted\\Dune.epub", "D:\\Downloads\\Dune (1).epub"]))).toEqual([]);
+  });
+});
+
+describe("buildLinkRequests / applyLinks", () => {
+  const lg = group(
+    file("D:\\a.pdf", 3, "D1:1"),
+    file("D:\\b.pdf", 2, "D1:2"),
+    file("E:\\c.pdf", 1, "E9:7"),
+    file("D:\\d.pdf", 1, "D1:1"),
+  );
+
+  it("links only to a kept copy on the same drive", () => {
+    const { requests, otherDrive } = buildLinkRequests([lg], new Set(["D:\\b.pdf", "E:\\c.pdf", "D:\\d.pdf"]));
+    expect(requests.map((r) => [r.path, r.keepPath])).toEqual([["D:\\b.pdf", "D:\\a.pdf"]]);
+    expect(otherDrive).toBe(1);
+  });
+
+  it("drops sets that become fully linked", () => {
+    const after = applyLinks([lg], [{ path: "D:\\b.pdf", keepPath: "D:\\a.pdf" }]);
+    expect(after).toHaveLength(1);
+    expect(after[0].wastedBytes).toBe(100);
+    const two = group(file("D:\\a.pdf", 1, "D1:1"), file("D:\\b.pdf", 1, "D1:2"));
+    expect(applyLinks([two], [{ path: "D:\\b.pdf", keepPath: "D:\\a.pdf" }])).toEqual([]);
   });
 });

@@ -119,3 +119,51 @@ export function withoutPaths(groups: DuplicateGroup[], removed: ReadonlySet<stri
   }
   return out;
 }
+
+/** Volume part of a file id ("volume:index"). */
+const volumeOf = (id: string | null) => (id ? id.split(":")[0] : null);
+
+/**
+ * Requests to replace marked files with hard links to a kept copy. A hard link needs the kept
+ * copy on the same drive, so files without one are counted in `otherDrive` and left out.
+ * Files that are already links to a kept copy are skipped silently.
+ */
+export function buildLinkRequests(
+  groups: DuplicateGroup[],
+  marked: Marked,
+): { requests: RemoveRequest[]; otherDrive: number } {
+  const requests: RemoveRequest[] = [];
+  let otherDrive = 0;
+  for (const g of groups) {
+    const kept = g.files.filter((f) => !marked.has(f.path));
+    if (kept.length === 0) continue;
+    for (const f of g.files) {
+      if (!marked.has(f.path)) continue;
+      if (f.fileId && kept.some((k) => k.fileId === f.fileId)) continue;
+      const keep = kept.find((k) => k.fileId && f.fileId && volumeOf(k.fileId) === volumeOf(f.fileId));
+      if (!keep) {
+        otherDrive++;
+        continue;
+      }
+      requests.push({ path: f.path, keepPath: keep.path, size: f.size, modified: f.modified, keepModified: keep.modified });
+    }
+  }
+  return { requests, otherDrive };
+}
+
+/** Update results after linking: linked paths now share the kept copy's file id. */
+export function applyLinks(groups: DuplicateGroup[], links: { path: string; keepPath: string }[]): DuplicateGroup[] {
+  const target = new Map(links.map((l) => [l.path, l.keepPath]));
+  const out: DuplicateGroup[] = [];
+  for (const g of groups) {
+    const idOf = new Map(g.files.map((f) => [f.path, f.fileId]));
+    const files = g.files.map((f) => {
+      const keep = target.get(f.path);
+      return keep && idOf.has(keep) ? { ...f, fileId: idOf.get(keep) ?? f.fileId } : f;
+    });
+    const distinct = new Set(files.map((f) => f.fileId ?? f.path)).size;
+    if (distinct < 2) continue;
+    out.push({ ...g, files, wastedBytes: g.size * (distinct - 1) });
+  }
+  return out;
+}

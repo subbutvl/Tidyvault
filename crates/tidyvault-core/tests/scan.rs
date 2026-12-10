@@ -247,7 +247,7 @@ fn recycle_refuses_unsafe_requests() {
             req(&a, &r.join("gone.pdf"), 8), // kept copy missing
             req(&a, &b, 9),                  // size changed
         ],
-        None,
+        &mut Cache::open_in_memory().unwrap(),
     );
     assert!(out.iter().all(|o| !o.ok && o.error.is_some()), "{out:?}");
     assert!(a.exists() && b.exists());
@@ -255,7 +255,7 @@ fn recycle_refuses_unsafe_requests() {
     // Kept copy rewritten with different content of the same length after the scan.
     let mut r = req(&a, &b, 8);
     r.keep_modified = Some(1);
-    let out = recycle_duplicates(&[r], None);
+    let out = recycle_duplicates(&[r], &mut Cache::open_in_memory().unwrap());
     assert!(!out[0].ok, "{out:?}");
     assert!(a.exists());
 }
@@ -276,4 +276,157 @@ fn library_files_respect_hidden_filter() {
     let mut o = opts(&r.join("batch2"));
     o.include_hidden = true;
     assert_eq!(scan(&o, &mut cache).groups.len(), 1);
+}
+
+mod merge_and_undo {
+    use super::*;
+    use tidyvault_core::actions::{hardlink_duplicates, undo_batch};
+    use tidyvault_core::fileid::file_identity;
+
+    fn req(path: &Path, keep: &Path) -> RemoveRequest {
+        RemoveRequest {
+            path: path.to_string_lossy().into(),
+            keep_path: keep.to_string_lossy().into(),
+            size: fs::metadata(path).unwrap().len(),
+            modified: None,
+            keep_modified: None,
+        }
+    }
+
+    #[test]
+    fn hardlink_merge_then_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let a = write(&r.join("x/a.pdf"), b"identical bytes");
+        let b = write(&r.join("y/b.pdf"), b"identical bytes");
+        let mut cache = Cache::open_in_memory().unwrap();
+        assert_eq!(scan(&opts(r), &mut cache).groups.len(), 1);
+
+        let out = hardlink_duplicates(&[req(&a, &b)], &mut cache);
+        assert!(out[0].ok, "{out:?}");
+        assert_eq!(file_identity(&a), file_identity(&b));
+        assert_eq!(fs::read(&a).unwrap(), b"identical bytes");
+        assert!(
+            scan(&opts(r), &mut cache).groups.is_empty(),
+            "linked copies are not waste"
+        );
+        // No temp files left behind.
+        assert_eq!(fs::read_dir(r.join("x")).unwrap().count(), 1);
+
+        // Linking again is a no-op and is not logged.
+        assert!(hardlink_duplicates(&[req(&a, &b)], &mut cache)[0].ok);
+        let history = cache.history(10).unwrap();
+        assert_eq!(history.len(), 1);
+
+        let undone = undo_batch(&mut cache, history[0].batch_id).unwrap();
+        assert!(undone[0].ok, "{undone:?}");
+        assert_ne!(file_identity(&a), file_identity(&b));
+        assert_eq!(fs::read(&a).unwrap(), b"identical bytes");
+        assert!(cache.history(10).unwrap()[0].items[0].undone);
+        // Undoing twice does nothing.
+        assert!(undo_batch(&mut cache, history[0].batch_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn hardlink_refuses_when_kept_copy_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let a = write(&d.path().join("a.pdf"), b"same");
+        let b = write(&d.path().join("b.pdf"), b"same");
+        let mut r = req(&a, &b);
+        r.keep_modified = Some(1);
+        let out = hardlink_duplicates(&[r], &mut Cache::open_in_memory().unwrap());
+        assert!(!out[0].ok);
+        assert_ne!(file_identity(&a), file_identity(&b));
+    }
+
+    #[test]
+    fn hardlink_refuses_when_contents_differ_despite_same_size_and_mtime() {
+        let d = tempfile::tempdir().unwrap();
+        let a = write(&d.path().join("a.pdf"), b"original");
+        let b = write(&d.path().join("b.pdf"), b"original");
+        let r = req(&a, &b);
+        let mtime = fs::metadata(&a).unwrap().modified().unwrap();
+        fs::write(&a, b"EDITED!!").unwrap(); // same length
+        fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let out = hardlink_duplicates(&[r], &mut Cache::open_in_memory().unwrap());
+        assert!(!out[0].ok, "{out:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"EDITED!!");
+    }
+
+    #[test]
+    fn undo_restores_the_right_copy_when_a_path_was_recycled_twice() {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let d = tempfile::tempdir_in(home).unwrap();
+        let a = d.path().join("a.pdf");
+        let b = write(&d.path().join("b.pdf"), b"version1");
+        let mut cache = Cache::open_in_memory().unwrap();
+        write(&a, b"version1");
+        assert!(recycle_duplicates(&[req(&a, &b)], &mut cache)[0].ok);
+        let first = cache.history(1).unwrap()[0].batch_id;
+        // Recycle-bin timestamps have one-second resolution.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        fs::write(&b, b"version2").unwrap();
+        write(&a, b"version2");
+        assert!(recycle_duplicates(&[req(&a, &b)], &mut cache)[0].ok);
+        let out = undo_batch(&mut cache, first).unwrap();
+        assert!(out[0].ok, "{out:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"version1");
+    }
+
+    #[test]
+    fn recycle_then_undo_restores_the_file() {
+        // Use a folder in the home directory so the user's Trash is on the same filesystem.
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let d = tempfile::tempdir_in(home).unwrap();
+        let a = write(&d.path().join("a.pdf"), b"restore me");
+        let b = write(&d.path().join("b.pdf"), b"restore me");
+        let mut cache = Cache::open_in_memory().unwrap();
+        assert!(recycle_duplicates(&[req(&a, &b)], &mut cache)[0].ok);
+        assert!(!a.exists());
+        let batch = cache.history(1).unwrap()[0].batch_id;
+        let out = undo_batch(&mut cache, batch).unwrap();
+        assert!(out[0].ok, "{out:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"restore me");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_recycle_finds_file_logged_under_another_path_spelling() {
+    // Like a Windows 8.3 short name: the logged folder path is an alias of the real one.
+    use tidyvault_core::actions::undo_batch;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let d = tempfile::tempdir_in(home).unwrap();
+    let real = d.path().join("real");
+    let a = write(&real.join("a.pdf"), b"alias me");
+    write(&real.join("b.pdf"), b"alias me");
+    std::os::unix::fs::symlink(&real, d.path().join("alias")).unwrap();
+    let via_alias = d.path().join("alias/a.pdf");
+    let mut cache = Cache::open_in_memory().unwrap();
+    let req = RemoveRequest {
+        path: via_alias.to_string_lossy().into(),
+        keep_path: d.path().join("alias/b.pdf").to_string_lossy().into(),
+        size: 8,
+        modified: None,
+        keep_modified: None,
+    };
+    assert!(recycle_duplicates(&[req], &mut cache)[0].ok);
+    assert!(!a.exists());
+    let batch = cache.history(1).unwrap()[0].batch_id;
+    let out = undo_batch(&mut cache, batch).unwrap();
+    assert!(out[0].ok, "{out:?}");
+    assert!(a.exists());
 }

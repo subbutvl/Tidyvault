@@ -4,9 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
-use tidyvault_core::actions::{recycle_duplicates, ActionOutcome, RemoveRequest};
+use tidyvault_core::actions::{
+    hardlink_duplicates, recycle_duplicates, undo_batch as undo_batch_core, ActionOutcome,
+    RemoveRequest,
+};
 use tidyvault_core::cache::CacheStats;
 use tidyvault_core::filters::{ExtensionGroup, EXTENSION_GROUPS};
+use tidyvault_core::history::HistoryBatch;
 use tidyvault_core::{run_scan, Cache, ScanOptions, ScanResult};
 
 struct AppState {
@@ -68,10 +72,43 @@ async fn recycle_files(
     state: State<'_, AppState>,
     requests: Vec<RemoveRequest>,
 ) -> Result<Vec<ActionOutcome>, String> {
-    let mut cache = state.open_cache().ok();
-    tauri::async_runtime::spawn_blocking(move || recycle_duplicates(&requests, cache.as_mut()))
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || recycle_duplicates(&requests, &mut cache))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn link_files(
+    state: State<'_, AppState>,
+    requests: Vec<RemoveRequest>,
+) -> Result<Vec<ActionOutcome>, String> {
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || hardlink_duplicates(&requests, &mut cache))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_history(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<HistoryBatch>, String> {
+    state
+        .open_cache()?
+        .history(limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn undo_batch(
+    state: State<'_, AppState>,
+    batch_id: i64,
+) -> Result<Vec<ActionOutcome>, String> {
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || undo_batch_core(&mut cache, batch_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -116,6 +153,9 @@ pub fn run() {
             start_scan,
             cancel_scan,
             recycle_files,
+            link_files,
+            list_history,
+            undo_batch,
             reveal_in_explorer,
             open_file,
             cache_stats,

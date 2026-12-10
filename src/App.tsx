@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api";
+import { HistoryView } from "./components/HistoryView";
 import { PreviewPane } from "./components/PreviewPane";
 import { ProgressView } from "./components/ProgressView";
 import { Results } from "./components/Results";
 import { DEFAULT_SETTINGS, ScanPanel, toScanOptions, type ScanSettings } from "./components/ScanPanel";
 import { formatBytes, plural } from "./lib/format";
 import {
+  applyLinks,
   autoSelect,
+  buildLinkRequests,
   buildRemoveRequests,
   reclaimableBytes,
   toggleMark,
@@ -15,7 +18,23 @@ import {
 } from "./lib/selection";
 import type { DuplicateGroup, ExtensionGroup, Progress, RemoveRequest, ScanResult } from "./types";
 
-type View = "setup" | "scanning" | "results";
+type View = "setup" | "scanning" | "results" | "history";
+
+interface Confirming {
+  mode: "recycle" | "link";
+  requests: RemoveRequest[];
+  /** Link mode: selected files skipped because no kept copy is on the same drive. */
+  otherDrive: number;
+}
+
+function describeFailures(failed: { path: string; error: string | null }[]): string {
+  if (failed.length === 0) return "";
+  const shown = failed
+    .slice(0, 3)
+    .map((f) => `${f.path} (${f.error})`)
+    .join("; ");
+  return ` ${failed.length} skipped: ${shown}${failed.length > 3 ? " …" : ""}`;
+}
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -41,7 +60,8 @@ export default function App() {
     loadJson("tidyvault.rule", { rule: "newest" as KeepRule, preferredFolder: "" }),
   );
   const [notice, setNotice] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<RemoveRequest[] | null>(null);
+  const [confirming, setConfirming] = useState<Confirming | null>(null);
+  const [backView, setBackView] = useState<View>("setup");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -90,31 +110,40 @@ export default function App() {
     }
   }
 
-  async function recycle(reqs: RemoveRequest[]) {
+  async function runAction(c: Confirming) {
     setBusy(true);
     try {
-      const outcomes = await api.recycleFiles(reqs);
-      const removed = new Set(outcomes.filter((o) => o.ok).map((o) => o.path));
+      const outcomes = c.mode === "recycle" ? await api.recycleFiles(c.requests) : await api.linkFiles(c.requests);
+      const okPaths = new Set(outcomes.filter((o) => o.ok).map((o) => o.path));
       const failed = outcomes.filter((o) => !o.ok);
-      const freed = reqs.filter((r) => removed.has(r.path)).reduce((s, r) => s + r.size, 0);
-      setGroups((gs) => withoutPaths(gs, removed));
-      setMarked((m) => new Set([...m].filter((p) => !removed.has(p))));
-      if (focused && removed.has(focused)) setFocused(null);
-      setNotice(
-        `Moved ${plural(removed.size, "file")} (${formatBytes(freed)}) to the Recycle Bin.` +
-          (failed.length
-            ? ` ${failed.length} skipped: ${failed
-                .slice(0, 3)
-                .map((f) => `${f.path} (${f.error})`)
-                .join("; ")}${failed.length > 3 ? " …" : ""}`
-            : ""),
-      );
+      const done = c.requests.filter((r) => okPaths.has(r.path));
+      const freed = done.reduce((s, r) => s + r.size, 0);
+      setMarked((m) => new Set([...m].filter((p) => !okPaths.has(p))));
+      if (c.mode === "recycle") {
+        setGroups((gs) => withoutPaths(gs, okPaths));
+        if (focused && okPaths.has(focused)) setFocused(null);
+        setNotice(
+          `Moved ${plural(okPaths.size, "file")} (${formatBytes(freed)}) to the Recycle Bin.` + describeFailures(failed),
+        );
+      } else {
+        setGroups((gs) => applyLinks(gs, done));
+        setNotice(
+          `Replaced ${plural(okPaths.size, "file")} with hard links, freeing ${formatBytes(freed)}.` +
+            describeFailures(failed),
+        );
+      }
     } catch (e) {
-      setNotice(`Could not move files: ${e}`);
+      setNotice(`Could not change files: ${e}`);
     } finally {
       setBusy(false);
       setConfirming(null);
     }
+  }
+
+  function openHistory() {
+    if (view === "scanning") return;
+    setBackView(view);
+    setView("history");
   }
 
   const focusedEntry = focused ? byPath.get(focused) : undefined;
@@ -126,7 +155,15 @@ export default function App() {
           <span className="logo">▣</span> Tidyvault
         </h1>
         <span className="hint">Find duplicate files and send the extras to the Recycle Bin</span>
+        <span className="spacer" />
+        {view !== "history" && view !== "scanning" && <button onClick={openHistory}>History &amp; undo</button>}
       </header>
+
+      {view === "history" && (
+        <main className="main narrow">
+          <HistoryView onBack={() => setView(backView)} />
+        </main>
+      )}
 
       {view === "setup" && (
         <main className="main narrow">
@@ -168,7 +205,10 @@ export default function App() {
             onClearMarks={() => setMarked(new Set())}
             onToggle={toggle}
             onFocus={setFocused}
-            onRecycle={() => setConfirming(buildRemoveRequests(groups, marked))}
+            onRecycle={() =>
+              setConfirming({ mode: "recycle", requests: buildRemoveRequests(groups, marked), otherDrive: 0 })
+            }
+            onLink={() => setConfirming({ mode: "link", ...buildLinkRequests(groups, marked) })}
             onNewScan={() => setView("setup")}
           />
           <PreviewPane
@@ -182,27 +222,56 @@ export default function App() {
       {confirming && (
         <div className="modal-backdrop">
           <div className="modal card">
-            <h2>Move {plural(confirming.length, "file")} to the Recycle Bin?</h2>
-            <p>
-              This frees about <strong>{formatBytes(reclaimable)}</strong>. At least one copy of every file is kept,
-              and you can restore anything from the Recycle Bin.
-            </p>
+            {confirming.mode === "recycle" ? (
+              <>
+                <h2>Move {plural(confirming.requests.length, "file")} to the Recycle Bin?</h2>
+                <p>
+                  This frees about <strong>{formatBytes(reclaimable)}</strong>. At least one copy of every file is
+                  kept, and you can undo this from <strong>History &amp; undo</strong> or restore files from the
+                  Recycle Bin.
+                </p>
+              </>
+            ) : (
+              <>
+                <h2>Replace {plural(confirming.requests.length, "file")} with hard links?</h2>
+                <p>
+                  Each selected path keeps working, but points to the same data as the kept copy, so the data is
+                  stored once. This frees about{" "}
+                  <strong>{formatBytes(confirming.requests.reduce((s, r) => s + r.size, 0))}</strong>. You can undo it
+                  from <strong>History &amp; undo</strong>.
+                </p>
+                <p className="hint">
+                  Each file is compared byte by byte with its kept copy first, so large files take a moment.
+                  Linked paths share one file: editing it through any path changes it everywhere. Good for books and
+                  movies you only read or watch.
+                </p>
+                {confirming.otherDrive > 0 && (
+                  <p className="warn-box">
+                    {plural(confirming.otherDrive, "selected file")} will be skipped because no kept copy is on the
+                    same drive. Hard links only work within one drive.
+                  </p>
+                )}
+              </>
+            )}
             <ul className="mono small confirm-list">
-              {confirming.slice(0, 8).map((r) => (
+              {confirming.requests.slice(0, 8).map((r) => (
                 <li key={r.path}>{r.path}</li>
               ))}
-              {confirming.length > 8 && <li>… and {(confirming.length - 8).toLocaleString()} more</li>}
+              {confirming.requests.length > 8 && (
+                <li>… and {(confirming.requests.length - 8).toLocaleString()} more</li>
+              )}
             </ul>
-            <p className="hint">
-              Files on network drives may be deleted permanently by Windows, because network shares have no Recycle
-              Bin.
-            </p>
+            <p className="hint">Files on network drives are skipped.</p>
             <div className="row end">
               <button disabled={busy} onClick={() => setConfirming(null)}>
                 Cancel
               </button>
-              <button className="danger" disabled={busy} onClick={() => recycle(confirming)}>
-                {busy ? "Moving…" : "Move to Recycle Bin"}
+              <button
+                className={confirming.mode === "recycle" ? "danger" : "primary"}
+                disabled={busy || confirming.requests.length === 0}
+                onClick={() => runAction(confirming)}
+              >
+                {busy ? "Working…" : confirming.mode === "recycle" ? "Move to Recycle Bin" : "Replace with hard links"}
               </button>
             </div>
           </div>

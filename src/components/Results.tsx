@@ -23,6 +23,7 @@ interface Props {
   onToggle: (group: DuplicateGroup, path: string) => void;
   onFocus: (path: string) => void;
   onRecycle: () => void;
+  onLink: () => void;
   onNewScan: () => void;
 }
 
@@ -159,9 +160,18 @@ export function Results(p: Props) {
           <strong>{plural(p.marked.size, "file")}</strong> selected ·{" "}
           <strong>{formatBytes(p.reclaimable)}</strong> will be freed
         </span>
-        <button className="danger" disabled={p.marked.size === 0} onClick={p.onRecycle}>
-          Move selected to Recycle Bin…
-        </button>
+        <span className="row">
+          <button
+            disabled={p.marked.size === 0}
+            onClick={p.onLink}
+            title="Keep every path working, but store the data only once (same drive only)"
+          >
+            Replace with hard links…
+          </button>
+          <button className="danger" disabled={p.marked.size === 0} onClick={p.onRecycle}>
+            Move selected to Recycle Bin…
+          </button>
+        </span>
       </div>
     </div>
   );
