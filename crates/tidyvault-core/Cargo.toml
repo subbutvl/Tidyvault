@@ -17,6 +17,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 trash = "5"
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "ppmd", "deflate"] }
+tar = "0.4"
 unrar = "0.5"
 walkdir = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -28,4 +30,5 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 [dev-dependencies]
 tempfile = "3"
 crc32fast = "1"
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

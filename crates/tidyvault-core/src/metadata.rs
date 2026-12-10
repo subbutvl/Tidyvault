@@ -75,7 +75,7 @@ pub fn read_metadata(path: &Path, category: &str) -> FileMeta {
         .to_ascii_lowercase();
     let tags = match ext.as_str() {
         "epub" => read_epub(path),
-        "cbz" | "cbr" => read_comicinfo(path),
+        "cbz" | "cbr" | "cb7" | "cbt" => read_comicinfo(path),
         "pdf" => read_pdf(path),
         e if AUDIO_TAG_EXTS.contains(&e) => read_audio(path),
         _ => None,

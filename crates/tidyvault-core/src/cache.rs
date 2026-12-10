@@ -22,8 +22,9 @@ const SCHEMA_VERSION: i32 = 7;
 
 /// Bump when the metadata readers change, so cached results from older readers are ignored.
 pub const META_VERSION: i64 = 2;
-/// Version for comics alone (3: ComicInfo.xml inside CBR), so other files aren't read again.
-pub const COMIC_META_VERSION: i64 = 3;
+/// Version for comics alone (3: ComicInfo.xml inside CBR; 4: CB7 and CBT), so other files
+/// aren't read again.
+pub const COMIC_META_VERSION: i64 = 4;
 
 /// The metadata reader version for files of `category`.
 pub fn meta_version(category: &str) -> i64 {

@@ -1,4 +1,4 @@
-//! Reading single entries from comic archives: CBZ (ZIP) and CBR (RAR).
+//! Reading single entries from comic archives: CBZ (ZIP), CBR (RAR), CB7 (7-Zip) and CBT (tar).
 //!
 //! The kind is read from the file's first bytes, not its extension: a `.cbr` that is really a
 //! ZIP (or the other way round) is common. RAR archives are read with the bundled UnRAR code,
@@ -12,18 +12,27 @@ use std::path::Path;
 pub enum Kind {
     Zip,
     Rar,
+    SevenZ,
+    Tar,
 }
 
 /// What kind of archive `path` is, by its first bytes.
 pub fn kind_of(path: &Path) -> Option<Kind> {
-    let mut magic = [0u8; 7];
-    let mut f = File::open(path).ok()?;
-    let n = f.read(&mut magic).ok()?;
-    let magic = &magic[..n];
+    let mut head = Vec::with_capacity(512);
+    File::open(path)
+        .ok()?
+        .take(512)
+        .read_to_end(&mut head)
+        .ok()?;
+    let magic = head.as_slice();
     if magic.starts_with(b"PK\x03\x04") || magic.starts_with(b"PK\x05\x06") {
         Some(Kind::Zip)
     } else if magic.starts_with(b"Rar!\x1a\x07") {
         Some(Kind::Rar)
+    } else if magic.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        Some(Kind::SevenZ)
+    } else if magic.len() >= 262 && &magic[257..262] == b"ustar" {
+        Some(Kind::Tar)
     } else {
         None
     }
@@ -59,6 +68,27 @@ pub fn entry_names(path: &Path) -> Option<Vec<String>> {
             }
             Some(out)
         }
+        Kind::SevenZ => Some(
+            sevenz_rust2::Archive::open(path)
+                .ok()?
+                .files
+                .iter()
+                .filter(|e| !e.is_directory())
+                .map(|e| e.name().replace('\\', "/"))
+                .collect(),
+        ),
+        Kind::Tar => {
+            let mut archive = tar::Archive::new(File::open(path).ok()?);
+            Some(
+                archive
+                    .entries()
+                    .ok()?
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.header().entry_type().is_file())
+                    .filter_map(|e| Some(e.path().ok()?.to_string_lossy().replace('\\', "/")))
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -89,6 +119,36 @@ pub fn read_entry(path: &Path, name: &str, max: u64) -> Option<Vec<u8>> {
                 }
                 archive = header.skip().ok()?;
             }
+        }
+        Kind::SevenZ => {
+            let mut reader =
+                sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty()).ok()?;
+            let entry = reader
+                .archive()
+                .files
+                .iter()
+                .find(|e| !e.is_directory() && e.name().replace('\\', "/") == name)?;
+            if entry.size() > max {
+                return None;
+            }
+            let stored = entry.name().to_string();
+            reader.read_file(&stored).ok()
+        }
+        Kind::Tar => {
+            let mut archive = tar::Archive::new(File::open(path).ok()?);
+            for entry in archive.entries().ok()? {
+                let mut entry = entry.ok()?;
+                let here = entry.path().ok()?.to_string_lossy().replace('\\', "/");
+                if here == name && entry.header().entry_type().is_file() {
+                    if entry.size() > max {
+                        return None;
+                    }
+                    let mut bytes = Vec::with_capacity(entry.size() as usize);
+                    (&mut entry).take(max).read_to_end(&mut bytes).ok()?;
+                    return Some(bytes);
+                }
+            }
+            None
         }
     }
 }

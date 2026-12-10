@@ -890,12 +890,7 @@ where
             .iter()
             .filter(|f| match wanted(&f.path) {
                 Some("images") => true,
-                Some("comics") => {
-                    covers
-                        && f.path.extension().is_some_and(|e| {
-                            e.eq_ignore_ascii_case("cbz") || e.eq_ignore_ascii_case("cbr")
-                        })
-                }
+                Some("comics") => covers,
                 _ => false,
             })
             .collect();
