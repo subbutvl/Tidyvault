@@ -223,10 +223,16 @@ pub fn strip_disc(title: &str) -> &str {
         };
         let after = after.trim_start_matches([' ', '_', '-', '.', '#']);
         let digits = after.bytes().take_while(|c| c.is_ascii_digit()).count();
-        let ends = after
-            .as_bytes()
-            .get(digits)
-            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        // Only a marker at the end: `Dune (Disc 2 of 4)`, never `The Disc 2 Sessions`.
+        let tail = after[digits..].trim_start();
+        let tail = tail
+            .strip_prefix("of")
+            .map(|t| {
+                t.trim_start()
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+            })
+            .unwrap_or(tail);
+        let ends = tail.trim_matches([' ', ')', ']', '}', '.']).is_empty();
         if (1..=3).contains(&digits) && ends {
             let head = title[..i].trim_end_matches([' ', '_', '-', '.', ',', ':', '(', '[', '{']);
             if !head.is_empty() {
@@ -277,6 +283,8 @@ mod tests {
         assert_eq!(strip_disc("Discworld"), "Discworld");
         assert_eq!(strip_disc("ABCD1 Story"), "ABCD1 Story");
         assert_eq!(strip_disc("CD1"), "CD1");
+        assert_eq!(strip_disc("The Disc 2 Sessions"), "The Disc 2 Sessions");
+        assert_eq!(strip_disc("Dune Disc 2 of 4"), "Dune");
     }
 
     #[test]
