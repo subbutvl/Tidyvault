@@ -45,6 +45,39 @@ fn cbz(path: &Path, pages: &[(&str, Vec<u8>)]) {
     zip.finish().unwrap();
 }
 
+/// A RAR 4 archive with stored (uncompressed) entries, written by hand: no RAR tool needed.
+fn cbr(path: &Path, pages: &[(&str, Vec<u8>)]) {
+    fn block(head_type: u8, flags: u16, rest: &[u8]) -> Vec<u8> {
+        let mut body = vec![head_type];
+        body.extend_from_slice(&flags.to_le_bytes());
+        body.extend_from_slice(&((rest.len() + 7) as u16).to_le_bytes());
+        body.extend_from_slice(rest);
+        let crc = (crc32fast::hash(&body) & 0xFFFF) as u16;
+        let mut out = crc.to_le_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    out.extend(block(0x73, 0, &[0; 6]));
+    for (name, data) in pages {
+        let mut h = Vec::new();
+        h.extend_from_slice(&(data.len() as u32).to_le_bytes()); // packed size
+        h.extend_from_slice(&(data.len() as u32).to_le_bytes()); // unpacked size
+        h.push(2); // Windows
+        h.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        h.extend_from_slice(&0x5A21_0000u32.to_le_bytes()); // a DOS date in 2025
+        h.push(20); // version needed: 2.0
+        h.push(0x30); // stored
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&0x20u32.to_le_bytes());
+        h.extend_from_slice(name.as_bytes());
+        out.extend(block(0x74, 0x8000, &h));
+        out.extend_from_slice(data);
+    }
+    out.extend(block(0x7B, 0x4000, &[]));
+    save(path, &out);
+}
+
 fn name(p: &str) -> String {
     Path::new(p)
         .file_name()
@@ -324,4 +357,76 @@ fn sets_marked_not_a_match_stay_hidden() {
     assert_eq!(res.groups.len(), 1);
     assert_eq!(res.groups[0].files.len(), 3);
     cache.clear_dismissed().unwrap();
+}
+
+#[test]
+fn cbr_covers_and_comic_info_are_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let cover = picture(300, 450, 2);
+    let page = encode(&picture(300, 450, 0), ImageFormat::Jpeg);
+    cbr(
+        &d.join("Space Story 01.cbr"),
+        &[
+            ("p10.jpg", page.clone()),
+            ("p1.jpg", encode(&cover, ImageFormat::Jpeg)),
+        ],
+    );
+    // A ZIP that was given a .cbr name, and a CBZ with an unrelated name.
+    let small = image::imageops::resize(&cover, 150, 225, image::imageops::FilterType::Triangle);
+    cbz(
+        &d.join("misnamed.cbr"),
+        &[("01.png", encode(&small, ImageFormat::Png))],
+    );
+    cbz(
+        &d.join("upload_x.cbz"),
+        &[("cover.jpg", encode(&cover, ImageFormat::Jpeg))],
+    );
+    // Issue 2 as a CBR whose ComicInfo.xml names it; its twin is named by file name only.
+    let info = br#"<ComicInfo><Series>Moon Girls</Series><Number>2</Number></ComicInfo>"#;
+    cbr(
+        &d.join("mg2_scan.cbr"),
+        &[
+            ("ComicInfo.xml", info.to_vec()),
+            ("01.jpg", encode(&picture(300, 450, 1), ImageFormat::Jpeg)),
+        ],
+    );
+    save(
+        &d.join("Moon Girls 002 (2016).cbz"),
+        b"PK\x05\x06 not really a zip",
+    );
+
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let summary: Vec<(String, Vec<String>)> = res
+        .groups
+        .iter()
+        .map(|g| {
+            let mut v: Vec<String> = g.files.iter().map(|f| name(&f.path)).collect();
+            v.sort();
+            (g.reason.clone(), v)
+        })
+        .collect();
+    assert!(
+        summary.contains(&(
+            "same series and issue".into(),
+            vec!["Moon Girls 002 (2016).cbz".into(), "mg2_scan.cbr".into()]
+        )),
+        "{summary:?}"
+    );
+    let covers = summary
+        .iter()
+        .find(|(r, _)| r.contains("cover"))
+        .unwrap_or_else(|| panic!("{summary:?}"));
+    assert_eq!(
+        covers.1,
+        vec!["Space Story 01.cbr", "misnamed.cbr", "upload_x.cbz"]
+    );
 }

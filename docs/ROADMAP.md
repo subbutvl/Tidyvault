@@ -22,7 +22,7 @@ works out every new path without touching the disk; `organize::apply_moves` move
 and logs each one in the `actions` table as kind `move`, so `undo_batch` can move a batch back.
 
 - Metadata (`metadata.rs`): EPUB OPF (title, creator, date, Calibre / EPUB 3 series),
-  `ComicInfo.xml` in CBZ, the PDF Info dictionary (found in the head/tail of the file or through a
+  `ComicInfo.xml` in CBZ and CBR (see Phase 9), the PDF Info dictionary (found in the head/tail of the file or through a
   classic xref table) or XMP, and audio tags through `lofty`. File-name parsing fills every gap.
   Metadata is read on each preview; it is not cached yet.
 - Moves never overwrite: `fileid::rename_no_replace` (MoveFileExW without REPLACE_EXISTING).
@@ -86,7 +86,15 @@ hash. "Not a match" stores every pair of a set in `dismissed` (schema v7); a lat
 only if all of its pairs were dismissed, so a new copy brings it back. `forget` and `rename_path`
 keep the pairs in step.
 
-Later ideas: comic pages beyond the cover, CBR covers (needs a RAR reader), HEIC.
+Phase 9: CBR. `archive.rs` lists and reads single entries from comic archives, choosing ZIP or
+RAR by the file's first bytes (misnamed `.cbr`/`.cbz` files are common). RAR uses the `unrar`
+crate, which bundles the UnRAR C++ source (built with MSVC on Windows; extraction only). Covers
+and `ComicInfo.xml` are read from both. Cache versions are split so only comics are read again:
+`cache::COMIC_META_VERSION` 3 (other metadata stays at `META_VERSION` 2) and
+`visual::COVER_VERSION` 3 (images stay at `FINGERPRINT_VERSION` 2). Tests build a stored RAR 4
+archive by hand, so no RAR tool is needed.
+
+Later ideas: comic pages beyond the cover, CB7 (7-Zip) covers, HEIC.
 
 ## Cache schema
 

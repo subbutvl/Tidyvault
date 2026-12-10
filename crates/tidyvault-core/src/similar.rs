@@ -892,9 +892,9 @@ where
                 Some("images") => true,
                 Some("comics") => {
                     covers
-                        && f.path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+                        && f.path.extension().is_some_and(|e| {
+                            e.eq_ignore_ascii_case("cbz") || e.eq_ignore_ascii_case("cbr")
+                        })
                 }
                 _ => false,
             })
@@ -943,15 +943,27 @@ where
             if result.cancelled || cancel.load(Ordering::Relaxed) {
                 Vec::new()
             } else {
-                let keys: Vec<(&str, u64, i64)> = picture_files
-                    .iter()
-                    .filter_map(|f| Some((f.path.to_str()?, f.size, f.modified?)))
-                    .collect();
-                let known = cache
-                    .as_deref()
-                    .and_then(|c| c.cached_fingerprints(&keys).ok())
-                    .unwrap_or_default();
-                let fresh: Mutex<Vec<crate::cache::PrintRow>> = Mutex::new(Vec::new());
+                // Images and comic covers are cached under their own versions.
+                let is_cover = |f: &crate::walk::Found| category_of(&f.path) == "comics";
+                let keys = |cover: bool| -> Vec<(&str, u64, i64)> {
+                    picture_files
+                        .iter()
+                        .filter(|f| is_cover(f) == cover)
+                        .filter_map(|f| Some((f.path.to_str()?, f.size, f.modified?)))
+                        .collect()
+                };
+                let mut known = HashMap::new();
+                if let Some(c) = cache.as_deref() {
+                    for (cover, version) in [
+                        (false, visual::FINGERPRINT_VERSION),
+                        (true, visual::COVER_VERSION),
+                    ] {
+                        if let Ok(m) = c.cached_fingerprints(&keys(cover), version) {
+                            known.extend(m);
+                        }
+                    }
+                }
+                let fresh: Mutex<Vec<(bool, crate::cache::PrintRow)>> = Mutex::new(Vec::new());
                 let out = pool.install(|| {
                     picture_files
                         .par_iter()
@@ -969,13 +981,14 @@ where
                             let print = match known.get(key.as_ref()) {
                                 Some(p) => *p,
                                 None => {
-                                    let p = if category_of(&f.path) == "comics" {
-                                        visual::fingerprint_cbz_cover(&f.path)
+                                    let cover = is_cover(f);
+                                    let p = if cover {
+                                        visual::fingerprint_comic_cover(&f.path)
                                     } else {
                                         visual::fingerprint_file(&f.path)
                                     };
                                     if let (Some(m), Ok(mut rows)) = (f.modified, fresh.lock()) {
-                                        rows.push((key.into_owned(), f.size, m, p));
+                                        rows.push((cover, (key.into_owned(), f.size, m, p)));
                                     }
                                     p
                                 }
@@ -985,8 +998,16 @@ where
                         .collect()
                 });
                 if let (Some(c), Ok(rows)) = (cache.as_mut(), fresh.into_inner()) {
-                    if !rows.is_empty() {
-                        let _ = c.store_fingerprints(&rows);
+                    let (covers, images): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.0);
+                    for (rows, version) in [
+                        (images, visual::FINGERPRINT_VERSION),
+                        (covers, visual::COVER_VERSION),
+                    ] {
+                        let rows: Vec<crate::cache::PrintRow> =
+                            rows.into_iter().map(|(_, r)| r).collect();
+                        if !rows.is_empty() {
+                            let _ = c.store_fingerprints(&rows, version);
+                        }
                     }
                 }
                 out

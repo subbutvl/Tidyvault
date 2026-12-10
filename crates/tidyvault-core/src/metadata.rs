@@ -75,7 +75,7 @@ pub fn read_metadata(path: &Path, category: &str) -> FileMeta {
         .to_ascii_lowercase();
     let tags = match ext.as_str() {
         "epub" => read_epub(path),
-        "cbz" => read_comicinfo(path),
+        "cbz" | "cbr" => read_comicinfo(path),
         "pdf" => read_pdf(path),
         e if AUDIO_TAG_EXTS.contains(&e) => read_audio(path),
         _ => None,
@@ -587,13 +587,10 @@ fn xml_attr_any(xml: &str, tag: &str, attr: &str) -> Option<String> {
 }
 
 fn read_comicinfo(path: &Path) -> Option<Tags> {
-    let mut zip = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
-    let name = zip
-        .file_names()
-        .filter_map(|n| n.ok())
-        .find(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))?
-        .into_owned();
-    let xml = zip_text(&mut zip, &name)?;
+    let names = crate::archive::entry_names(path)?;
+    let name = crate::archive::find_entry(&names, "ComicInfo.xml")?;
+    let bytes = crate::archive::read_entry(path, &name, MAX_XML)?;
+    let xml = String::from_utf8_lossy(&bytes).into_owned();
     let number =
         xml_text(&xml, "Number").or_else(|| xml_text(&xml, "Volume").map(|v| format!("Vol {v}")));
     Some(Tags {
