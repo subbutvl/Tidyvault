@@ -99,7 +99,7 @@ export interface HistoryBatch {
   items: HistoryItem[];
 }
 
-export type PlanStatus = "move" | "inPlace" | "noRule";
+export type PlanStatus = "move" | "inPlace" | "noRule" | "alreadyThere";
 
 export interface FileMeta {
   title: string | null;

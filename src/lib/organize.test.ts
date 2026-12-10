@@ -39,8 +39,9 @@ const plan: OrganizePlan = {
     m("D:\\In\\b.pdf", "move", { renamed: true }),
     m("D:\\Library\\c.epub", "inPlace"),
     m("D:\\In\\notes.txt", "noRule", { category: "other" }),
+    m("D:\\In\\saga.cbz", "alreadyThere"),
   ],
-  filesFound: 4,
+  filesFound: 5,
   cancelled: false,
   elapsedMs: 5,
   errors: [],
@@ -83,7 +84,7 @@ describe("organize options", () => {
 
 describe("plan helpers", () => {
   it("summarizes", () => {
-    expect(summarizePlan(plan)).toEqual({ move: 2, moveBytes: 20, inPlace: 1, noRule: 1, renamed: 1, fromTags: 1 });
+    expect(summarizePlan(plan)).toEqual({ move: 2, moveBytes: 20, inPlace: 1, noRule: 1, alreadyThere: 1, renamed: 1, fromTags: 1 });
   });
 
   it("filters", () => {

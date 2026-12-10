@@ -334,3 +334,50 @@ fn moves_across_drives_when_available() {
     assert!(undo_batch(&mut cache, b).unwrap()[0].ok);
     assert!(from.exists() && !to.exists());
 }
+
+#[test]
+fn leaves_files_alone_when_an_identical_copy_is_already_there() {
+    let (_tmp, src, dst) = setup();
+    // The comic is already in the library, byte for byte.
+    let there = dst.join("Comics").join("Saga");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("Saga 001.cbr"), b"comic-bytes").unwrap();
+    let plan = plan_organize(&opts(&src, &dst), &AtomicBool::new(false), |_| {}).unwrap();
+    let comic = plan
+        .moves
+        .iter()
+        .find(|m| m.from.ends_with("Saga 001 (2012).cbr"))
+        .unwrap();
+    assert_eq!(comic.status, PlanStatus::AlreadyThere, "{comic:?}");
+    assert!(comic.to.ends_with("Saga 001.cbr"));
+    // A different file at the target still gets a numbered name.
+    let movie = plan
+        .moves
+        .iter()
+        .find(|m| m.from.ends_with(".mkv"))
+        .unwrap();
+    assert_eq!(movie.status, PlanStatus::Move);
+    assert!(movie.renamed);
+}
+
+#[test]
+fn rules_fall_back_when_a_value_is_missing() {
+    let (_tmp, src, dst) = setup();
+    let mut o = opts(&src, &dst);
+    o.templates.insert(
+        "ebooks".into(),
+        "Ebooks/{series|{parent}|Loose}/{title}".into(),
+    );
+    let plan = plan_organize(&o, &AtomicBool::new(false), |_| {}).unwrap();
+    let to = |name: &str| {
+        plan.moves
+            .iter()
+            .find(|m| m.from.ends_with(name))
+            .unwrap()
+            .to
+            .replace('\\', "/")
+    };
+    // No series: the EPUB uses its folder name, the PDF in the top folder uses its own.
+    assert!(to("stories.epub").ends_with("Ebooks/batch1/Stories of Your Life.epub"));
+    assert!(to("scan0001.pdf").ends_with("Ebooks/Downloads/Pattern Recognition.pdf"));
+}

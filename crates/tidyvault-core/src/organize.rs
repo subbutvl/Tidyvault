@@ -39,6 +39,7 @@ pub const PLACEHOLDERS: &[&str] = &[
     "initial",
     "modifiedYear",
     "modifiedMonth",
+    "parent",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +83,9 @@ pub enum PlanStatus {
     InPlace,
     /// No rule for this kind of file; it stays where it is.
     NoRule,
+    /// A byte-identical copy is already at the rule's path (`to`). The file is left alone;
+    /// Find duplicates can remove the extra copy.
+    AlreadyThere,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,18 +166,11 @@ pub fn validate_template(t: &str) -> Result<(), String> {
     }
     let mut rest = t;
     while let Some(open) = rest.find('{') {
-        let close = rest[open..].find('}').ok_or("a { has no matching }")? + open;
-        let name = &rest[open + 1..close];
-        if !PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(name)) {
-            return Err(format!(
-                "unknown placeholder {{{name}}}; use one of {}",
-                PLACEHOLDERS
-                    .iter()
-                    .map(|p| format!("{{{p}}}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
+        if rest[..open].contains('}') {
+            return Err("a } has no matching {".into());
         }
+        let close = find_close(rest, open).ok_or("a { has no matching }")?;
+        validate_expr(&rest[open + 1..close])?;
         rest = &rest[close + 1..];
     }
     if rest.contains('}') {
@@ -182,6 +179,84 @@ pub fn validate_template(t: &str) -> Result<(), String> {
     for comp in t.split(['/', '\\']) {
         if comp.trim() == ".." || comp.trim() == "." {
             return Err("\".\" and \"..\" are not allowed in a rule".into());
+        }
+    }
+    Ok(())
+}
+
+/// Index of the `}` that closes the `{` at `open`, allowing nested braces.
+fn find_close(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split the inside of `{...}` on `|` at the top level: `series|{parent}|Misc`.
+fn split_alternatives(expr: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, c) in expr.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                out.push(&expr[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&expr[start..]);
+    out
+}
+
+fn is_placeholder(name: &str) -> bool {
+    PLACEHOLDERS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(name.trim()))
+}
+
+fn unknown_placeholder(name: &str) -> String {
+    format!(
+        "unknown placeholder {{{name}}}; use one of {}",
+        PLACEHOLDERS
+            .iter()
+            .map(|p| format!("{{{p}}}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// Check the inside of one `{...}`. The first part must be a placeholder; later parts
+/// (after `|`) are fallbacks: another placeholder, text with placeholders, or plain text.
+fn validate_expr(expr: &str) -> Result<(), String> {
+    let alts = split_alternatives(expr);
+    if !is_placeholder(alts[0]) {
+        return Err(unknown_placeholder(alts[0]));
+    }
+    for alt in &alts[1..] {
+        if alt.contains(['/', '\\']) {
+            return Err("a fallback cannot contain / or \\".into());
+        }
+        let mut rest = *alt;
+        while let Some(open) = rest.find('{') {
+            let close = find_close(rest, open).ok_or("a { has no matching }")?;
+            validate_expr(&rest[open + 1..close])?;
+            rest = &rest[close + 1..];
+        }
+        if rest.contains('}') {
+            return Err("a } has no matching {".into());
         }
     }
     Ok(())
@@ -196,6 +271,8 @@ pub struct TemplateInput<'a> {
     pub ext: &'a str,
     pub category: &'a str,
     pub modified: Option<i64>,
+    /// Name of the folder the file is in now.
+    pub parent: &'a str,
 }
 
 /// (year, month) of a Unix time in milliseconds (UTC).
@@ -245,6 +322,7 @@ fn placeholder_value(name: &str, i: &TemplateInput) -> String {
             .modified
             .map(|ms| format!("{:02}", year_month(ms).1))
             .unwrap_or_default(),
+        "parent" => i.parent.to_string(),
         _ => String::new(),
     }
 }
@@ -292,6 +370,42 @@ pub fn sanitize_component(raw: &str) -> String {
     s
 }
 
+/// Fill in text that may hold placeholders. Returns `None` if any placeholder in it is
+/// empty, so a fallback such as `{series|{author} collection}` is skipped when it would be
+/// only half filled.
+fn fill_text(text: &str, input: &TemplateInput) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let close = find_close(rest, open)?;
+        let v = eval_expr(&rest[open + 1..close], input);
+        if v.trim().is_empty() {
+            return None;
+        }
+        out.push_str(&v);
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Value of one `{...}`: the first alternative that is not empty.
+fn eval_expr(expr: &str, input: &TemplateInput) -> String {
+    let alts = split_alternatives(expr);
+    for (i, alt) in alts.iter().enumerate() {
+        let v = if i == 0 || (is_placeholder(alt) && !alt.contains('{')) {
+            placeholder_value(alt.trim(), input)
+        } else {
+            fill_text(alt, input).unwrap_or_default()
+        };
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    String::new()
+}
+
 /// Relative path for a file under a rule, including the extension.
 pub fn render_template(template: &str, input: &TemplateInput) -> PathBuf {
     let comps: Vec<&str> = template
@@ -304,10 +418,10 @@ pub fn render_template(template: &str, input: &TemplateInput) -> PathBuf {
         let mut rest = *comp;
         while let Some(open) = rest.find('{') {
             raw.push_str(&rest[..open]);
-            let Some(close) = rest[open..].find('}').map(|c| c + open) else {
+            let Some(close) = find_close(rest, open) else {
                 break;
             };
-            raw.push_str(&placeholder_value(&rest[open + 1..close], input));
+            raw.push_str(&eval_expr(&rest[open + 1..close], input));
             rest = &rest[close + 1..];
         }
         raw.push_str(rest);
@@ -580,6 +694,12 @@ where
                         .extension()
                         .map(|e| e.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    let parent = f
+                        .path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     let rel = render_template(
                         t,
                         &TemplateInput {
@@ -588,6 +708,7 @@ where
                             ext: &ext,
                             category: cat,
                             modified: f.modified,
+                            parent: &parent,
                         },
                     );
                     Some(opts.target_root.join(rel))
@@ -600,9 +721,21 @@ where
                     }
                 }
             }
-            let mut planned: Vec<Option<(PathBuf, bool)>> = vec![None; files.len()];
+            let mut planned: Vec<Option<(PathBuf, PlanStatus, bool)>> = vec![None; files.len()];
             for (i, to) in pending {
                 let from = &files[i].path;
+                // An identical copy already sits where this file would go: leave both alone
+                // instead of adding a numbered second copy.
+                if !claimed.contains(&path_key(&to))
+                    && path_key(&to) != path_key(from)
+                    && std::fs::metadata(&to)
+                        .map(|m| m.is_file() && m.len() == files[i].size)
+                        .unwrap_or(false)
+                    && same_contents(from, &to).unwrap_or(false)
+                {
+                    planned[i] = Some((to, PlanStatus::AlreadyThere, false));
+                    continue;
+                }
                 let same_file = |p: &Path| path_key(p) == path_key(from);
                 let taken = |p: &Path| {
                     !same_file(p)
@@ -617,7 +750,7 @@ where
                 claimed.insert(path_key(&chosen));
                 // `Title (2).mkv` organized again lands on its own name: already in place.
                 if chosen != *from {
-                    planned[i] = Some((chosen.clone(), chosen != to));
+                    planned[i] = Some((chosen.clone(), PlanStatus::Move, chosen != to));
                 }
             }
             plan.moves = files
@@ -628,8 +761,8 @@ where
                     let category = category_of(&f.path).to_string();
                     let from = f.path.to_string_lossy().into_owned();
                     let (to, status, renamed) = match p {
-                        Some((to, renamed)) => {
-                            (to.to_string_lossy().into_owned(), PlanStatus::Move, renamed)
+                        Some((to, status, renamed)) => {
+                            (to.to_string_lossy().into_owned(), status, renamed)
                         }
                         None if meta.is_some() => (from.clone(), PlanStatus::InPlace, false),
                         None => (from.clone(), PlanStatus::NoRule, false),
@@ -853,6 +986,7 @@ mod tests {
             ext,
             category: cat,
             modified: Some(1_700_000_000_000), // 2023-11-14
+            parent: "Old Folder",
         }
     }
 
@@ -897,6 +1031,49 @@ mod tests {
         );
         let p = render_template("{initial}/{author}", &input(&meta, "x", "", "ebooks"));
         assert_eq!(p, PathBuf::from("F").join("Frank Herbert"));
+    }
+
+    #[test]
+    fn falls_back_to_other_values() {
+        let bare = FileMeta {
+            title: Some("Notes".into()),
+            ..Default::default()
+        };
+        let i = input(&bare, "notes", "pdf", "ebooks");
+        let r = |t: &str| render_template(t, &i);
+        assert_eq!(
+            r("{series|Standalone}/{title}"),
+            PathBuf::from("Standalone").join("Notes.pdf")
+        );
+        assert_eq!(
+            r("{series|{parent}}/{title}"),
+            PathBuf::from("Old Folder").join("Notes.pdf")
+        );
+        // A half-filled fallback is skipped.
+        assert_eq!(
+            r("{series|{author} collection|Misc}/{name}"),
+            PathBuf::from("Misc").join("notes.pdf")
+        );
+        assert_eq!(
+            r("{author|{title} by unknown}/{name}"),
+            PathBuf::from("Notes by unknown").join("notes.pdf")
+        );
+        let full = FileMeta {
+            series: Some("Saga".into()),
+            ..bare.clone()
+        };
+        assert_eq!(
+            render_template(
+                "{series|{parent}}/{title}",
+                &input(&full, "n", "pdf", "ebooks")
+            ),
+            PathBuf::from("Saga").join("Notes.pdf")
+        );
+        assert!(validate_template("{series|{parent}|Misc}/{title}").is_ok());
+        assert!(validate_template("{series|{nope}}").is_err());
+        assert!(validate_template("{series|{parent}").is_err());
+        assert!(validate_template("{series|a/b}").is_err());
+        assert!(validate_template("{Standalone|series}").is_err());
     }
 
     #[test]

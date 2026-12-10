@@ -127,6 +127,7 @@ function mockPlan(opts: OrganizeOptions): OrganizePlan {
     row("D:\\Downloads\\old\\Saga Vol. 01.cbz", "Comics\\Saga\\Saga Vol 01.cbz", "comics", meta({ series: "Saga", number: "Vol 01", author: "Brian K. Vaughan" })),
     row("D:\\Downloads\\Dune\\Dune - Part 01.mp3", "Audiobooks\\Frank Herbert\\Dune\\Dune - Part 01.mp3", "audio", meta({ title: "Dune", author: "Frank Herbert", year: 2007 })),
     row(`${root}\\Ebooks\\Ted Chiang\\Exhalation.epub`, null, "ebooks", meta({ title: "Exhalation", author: "Ted Chiang" }), { status: "inPlace" }),
+    row("D:\\Downloads\\Saga 001.cbz", "Comics\\Saga\\Saga 001.cbz", "comics", meta({ series: "Saga", number: "001" }, "name"), { status: "alreadyThere" }),
     row("D:\\Downloads\\readme.txt", null, "other", meta({}, "name")),
   ];
   return { moves, filesFound: moves.length, cancelled: false, elapsedMs: 2_300, errors: [], errorCount: 0 };
