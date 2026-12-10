@@ -1,0 +1,253 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+use tidyvault_core::actions::{recycle_duplicates, RemoveRequest};
+use tidyvault_core::{run_scan, Cache, Phase, ScanOptions, ScanResult};
+
+fn write(p: &Path, data: &[u8]) -> PathBuf {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, data).unwrap();
+    p.to_path_buf()
+}
+
+fn opts(root: &Path) -> ScanOptions {
+    ScanOptions {
+        roots: vec![root.to_path_buf()],
+        threads: 2,
+        ..Default::default()
+    }
+}
+
+fn scan(o: &ScanOptions, cache: &mut Cache) -> ScanResult {
+    run_scan(o, cache, &AtomicBool::new(false), |_| {}).unwrap()
+}
+
+fn group_paths(r: &ScanResult) -> Vec<Vec<String>> {
+    let mut v: Vec<Vec<String>> = r
+        .groups
+        .iter()
+        .map(|g| {
+            let mut p: Vec<String> = g
+                .files
+                .iter()
+                .map(|f| {
+                    Path::new(&f.path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            p.sort();
+            p
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Big enough to need a separate full hash, identical start and end, different middle.
+fn big(fill: u8, middle: u8) -> Vec<u8> {
+    let mut v = vec![fill; 1024 * 1024];
+    v[512 * 1024] = middle;
+    v
+}
+
+#[test]
+fn finds_exact_duplicates_and_ignores_lookalikes() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("a/book.pdf"), b"same content");
+    write(&r.join("b/book copy.pdf"), b"same content");
+    write(&r.join("b/other.pdf"), b"diff content"); // same size, different bytes
+    write(&r.join("m/movie1.mkv"), &big(7, 1));
+    write(&r.join("m/movie2.mkv"), &big(7, 1));
+    write(&r.join("m/movie3.mkv"), &big(7, 2)); // same size + partial hash, different middle
+    write(&r.join("empty1.txt"), b"");
+    write(&r.join("empty2.txt"), b"");
+
+    let mut cache = Cache::open_in_memory().unwrap();
+    let res = scan(&opts(r), &mut cache);
+    assert_eq!(
+        group_paths(&res),
+        vec![
+            vec!["book copy.pdf", "book.pdf"],
+            vec!["movie1.mkv", "movie2.mkv"]
+        ]
+    );
+    assert_eq!(res.files_scanned, 6, "zero-byte files are ignored");
+    assert_eq!(res.duplicate_files, 2);
+    assert_eq!(res.wasted_bytes, 12 + 1024 * 1024);
+    // Biggest waste first.
+    assert!(res.groups[0].files[0].path.ends_with("movie1.mkv"));
+    assert!(res.groups[0].files[0].modified.is_some());
+}
+
+#[test]
+fn rescans_use_the_cache() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("x/1.mkv"), &big(1, 1));
+    write(&r.join("y/2.mkv"), &big(1, 1));
+    let mut cache = Cache::open_in_memory().unwrap();
+    let first = scan(&opts(r), &mut cache);
+    assert_eq!(first.groups.len(), 1);
+    assert_eq!(first.cache_hits, 0);
+    assert!(first.bytes_hashed > 0);
+
+    let second = scan(&opts(r), &mut cache);
+    assert_eq!(second.groups.len(), 1);
+    assert_eq!(second.cache_hits, 2);
+    assert_eq!(second.files_hashed, 0);
+    assert_eq!(second.bytes_hashed, 0);
+}
+
+#[test]
+fn filters_by_type_size_and_depth() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("a.EPUB"), b"1234567890");
+    write(&r.join("sub/a.epub"), b"1234567890");
+    write(&r.join("c.pdf"), b"1234567890");
+    write(&r.join("d.pdf"), b"1234567890");
+    write(&r.join("s1.epub"), b"xy");
+    write(&r.join("s2.epub"), b"xy");
+
+    let mut cache = Cache::open_in_memory().unwrap();
+    let mut o = opts(r);
+    o.extensions = vec![".epub".into()];
+    assert_eq!(
+        group_paths(&scan(&o, &mut cache)),
+        vec![vec!["a.EPUB", "a.epub"], vec!["s1.epub", "s2.epub"]]
+    );
+
+    o.min_size = 5;
+    assert_eq!(
+        group_paths(&scan(&o, &mut cache)),
+        vec![vec!["a.EPUB", "a.epub"]]
+    );
+
+    o.recursive = false;
+    o.include_library = false;
+    assert!(
+        scan(&o, &mut cache).groups.is_empty(),
+        "sub/ is not scanned"
+    );
+}
+
+#[test]
+fn new_batch_is_compared_against_earlier_batches() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("batch1/book.pdf"), b"the same book");
+    write(&r.join("batch2/book (1).pdf"), b"the same book");
+    let mut cache = Cache::open_in_memory().unwrap();
+
+    let first = scan(&opts(&r.join("batch1")), &mut cache);
+    assert!(first.groups.is_empty());
+
+    let second = scan(&opts(&r.join("batch2")), &mut cache);
+    assert_eq!(group_paths(&second), vec![vec!["book (1).pdf", "book.pdf"]]);
+    assert_eq!(second.library_files_compared, 1);
+    let lib = second.groups[0]
+        .files
+        .iter()
+        .find(|f| f.from_library)
+        .unwrap();
+    assert!(lib.path.contains("batch1"));
+
+    // Turned off: batch2 alone has no duplicates.
+    let mut o = opts(&r.join("batch2"));
+    o.include_library = false;
+    assert!(scan(&o, &mut cache).groups.is_empty());
+
+    // A library file that was deleted meanwhile is forgotten.
+    fs::remove_file(r.join("batch1/book.pdf")).unwrap();
+    assert!(scan(&opts(&r.join("batch2")), &mut cache).groups.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_links_are_not_reported_as_waste() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let a = write(&r.join("a.pdf"), b"linked content");
+    fs::hard_link(&a, r.join("b.pdf")).unwrap();
+    let mut cache = Cache::open_in_memory().unwrap();
+    assert!(scan(&opts(r), &mut cache).groups.is_empty());
+
+    write(&r.join("c.pdf"), b"linked content");
+    let res = scan(&opts(r), &mut cache);
+    assert_eq!(res.groups.len(), 1);
+    assert_eq!(res.groups[0].files.len(), 3);
+    assert_eq!(res.wasted_bytes, 14, "two links count as one copy");
+}
+
+#[test]
+fn hidden_and_system_folders_are_skipped() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("a.pdf"), b"content!");
+    write(&r.join("$RECYCLE.BIN/b.pdf"), b"content!");
+    #[cfg(unix)]
+    write(&r.join(".hidden/c.pdf"), b"content!");
+    let mut cache = Cache::open_in_memory().unwrap();
+    assert!(scan(&opts(r), &mut cache).groups.is_empty());
+}
+
+#[test]
+fn cancel_returns_quickly_and_reports_it() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("a.pdf"), b"content!");
+    write(&r.join("b.pdf"), b"content!");
+    let mut cache = Cache::open_in_memory().unwrap();
+    let res = run_scan(&opts(r), &mut cache, &AtomicBool::new(true), |_| {}).unwrap();
+    assert!(res.cancelled);
+    assert!(res.groups.is_empty());
+}
+
+#[test]
+fn reports_progress_and_finishes_with_done() {
+    let d = tempfile::tempdir().unwrap();
+    write(&d.path().join("a.pdf"), b"content!");
+    let last = Mutex::new(None);
+    let mut cache = Cache::open_in_memory().unwrap();
+    run_scan(&opts(d.path()), &mut cache, &AtomicBool::new(false), |p| {
+        *last.lock().unwrap() = Some(p.phase);
+    })
+    .unwrap();
+    assert_eq!(*last.lock().unwrap(), Some(Phase::Done));
+}
+
+#[test]
+fn missing_root_is_an_error() {
+    let mut cache = Cache::open_in_memory().unwrap();
+    let o = opts(Path::new("/definitely/not/here"));
+    assert!(run_scan(&o, &mut cache, &AtomicBool::new(false), |_| {}).is_err());
+}
+
+#[test]
+fn recycle_refuses_unsafe_requests() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let a = write(&r.join("a.pdf"), b"content!");
+    let b = write(&r.join("b.pdf"), b"content!");
+    let req = |path: &Path, keep: &Path, size| RemoveRequest {
+        path: path.to_string_lossy().into(),
+        keep_path: keep.to_string_lossy().into(),
+        size,
+        modified: None,
+    };
+    let out = recycle_duplicates(
+        &[
+            req(&a, &a, 8),                  // same file
+            req(&a, &r.join("gone.pdf"), 8), // kept copy missing
+            req(&a, &b, 9),                  // size changed
+        ],
+        None,
+    );
+    assert!(out.iter().all(|o| !o.ok && o.error.is_some()), "{out:?}");
+    assert!(a.exists() && b.exists());
+}
