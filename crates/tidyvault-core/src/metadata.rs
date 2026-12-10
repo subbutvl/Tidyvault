@@ -41,18 +41,37 @@ fn clean(s: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn year_of(s: &str) -> Option<String> {
+/// Byte positions of standalone 4-digit years (19xx/20xx). Works on bytes, so any text is safe.
+fn year_positions(s: &str) -> Vec<usize> {
     let b = s.as_bytes();
-    (0..b.len().saturating_sub(3)).find_map(|i| {
-        let w = &s[i..i + 4];
-        let before_ok = i == 0 || !b[i - 1].is_ascii_digit();
-        let after_ok = i + 4 >= b.len() || !b[i + 4].is_ascii_digit();
-        (w.bytes().all(|c| c.is_ascii_digit())
-            && (w.starts_with("19") || w.starts_with("20"))
-            && before_ok
-            && after_ok)
-            .then(|| w.to_string())
-    })
+    let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    (0..b.len().saturating_sub(3))
+        .filter(|&i| {
+            (i == 0 || !digit(i - 1))
+                && (0..4).all(|k| digit(i + k))
+                && !digit(i + 4)
+                && (b[i..i + 2] == *b"19" || b[i..i + 2] == *b"20")
+        })
+        .collect()
+}
+
+fn year_of(s: &str) -> Option<String> {
+    // Year positions are ASCII digits, so slicing there is on a char boundary.
+    year_positions(s).first().map(|&i| s[i..i + 4].to_string())
+}
+
+/// The release year in a movie file name: prefer one in brackets ("Blade Runner 2049 (2017)"),
+/// else the last one after the start ("2012.2009.1080p" -> 2009).
+fn movie_year(s: &str) -> Option<usize> {
+    let pos = year_positions(s);
+    let b = s.as_bytes();
+    let bracketed = pos
+        .iter()
+        .rev()
+        .find(|&&i| i > 0 && matches!(b[i - 1], b'(' | b'['));
+    bracketed
+        .or_else(|| pos.iter().rev().find(|&&i| i > 0))
+        .copied()
 }
 
 /// Fill gaps from the file name.
@@ -67,8 +86,8 @@ fn fill_from_file_name(path: &Path, ext: &str, md: &mut Metadata) {
     if is_video {
         // "Arrival.2016.1080p.BluRay" / "Arrival (2016) [1080p]" -> title "Arrival", year 2016
         let spaced = stem.replace(['.', '_'], " ");
-        if let Some(y) = year_of(&spaced) {
-            let pos = spaced.find(&y).unwrap_or(spaced.len());
+        if let Some(pos) = movie_year(&spaced) {
+            let y = spaced[pos..pos + 4].to_string();
             let title = spaced[..pos].trim_end_matches(|c: char| " -([{".contains(c));
             if md.title.is_none() && !title.trim().is_empty() {
                 md.title = clean(title);
@@ -381,8 +400,19 @@ mod tests {
         let m = md("Blade Runner 2049 (2017) [1080p].mp4");
         assert_eq!(
             (m.title.as_deref(), m.year.as_deref()),
-            (Some("Blade Runner"), Some("2049"))
+            (Some("Blade Runner 2049"), Some("2017"))
         );
+        let m = md("2012.2009.1080p.mkv");
+        assert_eq!(
+            (m.title.as_deref(), m.year.as_deref()),
+            (Some("2012"), Some("2009"))
+        );
+        let m = md("Amélie.2001.Café ß.mkv");
+        assert_eq!(
+            (m.title.as_deref(), m.year.as_deref()),
+            (Some("Amélie"), Some("2001"))
+        );
+        assert_eq!(year_of("日本語 1999 ü"), Some("1999".into()));
         let m = md("Home Video.avi");
         assert_eq!((m.title.as_deref(), m.year), (Some("Home Video"), None));
     }
