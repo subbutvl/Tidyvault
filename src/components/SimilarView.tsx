@@ -490,7 +490,11 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
                               onError={(e) => (e.currentTarget.style.visibility = "hidden")}
                             />
                           )}
+                          {f.folder && <span title="A folder of chapters, taken as one copy">📁 </span>}
                           {name}
+                          {f.folder && (
+                            <span className="hint"> · folder of {plural(f.fileCount ?? 0, "file")}</span>
+                          )}
                           {i === g.suggestedKeep && <span className="tag keep">suggested</span>}
                         </td>
                         <td className="mono small hint" title={dir}>
@@ -564,9 +568,18 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
               <strong>{formatBytes(confirming.reduce((n, x) => n + x.size, 0))}</strong>. The copy marked "keep" in
               each set stays, and you can undo this from <strong>History &amp; undo</strong>.
             </p>
+            {confirming.some((x) => x.folder) && (
+              <p>
+                Folders go whole, with everything directly in them (chapters, cover, notes). A folder is skipped if
+                its contents changed since the search or it now holds other folders.
+              </p>
+            )}
             <ul className="mono small confirm-list">
               {confirming.slice(0, 8).map((x) => (
-                <li key={x.path}>{x.path}</li>
+                <li key={x.path}>
+                  {x.path}
+                  {x.folder ? " (folder)" : ""}
+                </li>
               ))}
               {confirming.length > 8 && <li>… and {(confirming.length - 8).toLocaleString()} more</li>}
             </ul>

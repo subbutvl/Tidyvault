@@ -214,6 +214,7 @@ fn similar_removal_keeps_a_different_sized_copy() {
         modified: None,
         keep_modified: None,
         keep_size: None,
+        folder: false,
     };
     assert!(
         check_removable(&req).is_err(),
@@ -308,4 +309,84 @@ fn close_titles_match_and_lengths_split() {
     assert_eq!(br.files[0].duration_ms, Some(117 * 60 * 1000));
     assert!(!br.fuzzy);
     assert!(find("Final Cut.mp4").is_none());
+}
+
+#[test]
+fn audiobook_folders_are_one_copy() {
+    use tidyvault_core::actions::{check_removable_similar, RemoveRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    put(d, "audio/Frank Herbert - Dune/01.mp3", 100);
+    put(d, "audio/Frank Herbert - Dune/02.mp3", 100);
+    put(d, "audio/Frank Herbert - Dune/cover.jpg", 7);
+    put(d, "backup/Frank Herbert - Dune/Part 1.mp3", 120);
+    put(d, "backup/Frank Herbert - Dune/Part 2.mp3", 120);
+    put(d, "backup/Frank Herbert - Dune/Part 3.mp3", 120);
+    put(d, "single/Frank Herbert - Dune.m4b", 300);
+    // A folder holding another folder is never taken as one copy.
+    put(d, "nested/Frank Herbert - Dune/01.mp3", 100);
+    put(d, "nested/Frank Herbert - Dune/02.mp3", 100);
+    put(d, "nested/Frank Herbert - Dune/extra/notes.txt", 1);
+    // A folder of M4Bs holds separate books, not chapters.
+    put(d, "books/Frank Herbert - Dune Messiah.m4b", 50);
+    put(d, "books/Frank Herbert - Children of Dune.m4b", 50);
+
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let summary: Vec<Vec<String>> = res
+        .groups
+        .iter()
+        .map(|g| g.files.iter().map(|f| f.path.clone()).collect())
+        .collect();
+    assert_eq!(res.groups.len(), 1, "{summary:?}");
+    let g = &res.groups[0];
+    assert_eq!(g.category, "audio");
+    assert_eq!(g.files.len(), 3, "{summary:?}");
+    let folders: Vec<_> = g.files.iter().filter(|f| f.folder).collect();
+    assert_eq!(folders.len(), 2);
+    let audio = folders.iter().find(|f| f.path.contains("audio")).unwrap();
+    assert_eq!(audio.size, 207, "cover counts with the folder");
+    assert_eq!(audio.file_count, Some(2));
+    assert!(g.files[g.suggested_keep].path.ends_with("Dune.m4b"));
+
+    // Removing a folder: allowed while it holds what the search saw, keeping the M4B.
+    let keep = g.files.iter().find(|f| !f.folder).unwrap();
+    let req = RemoveRequest {
+        path: audio.path.clone(),
+        keep_path: keep.path.clone(),
+        size: audio.size,
+        modified: audio.modified,
+        keep_modified: keep.modified,
+        keep_size: Some(keep.size),
+        folder: true,
+    };
+    assert!(check_removable_similar(&req).is_ok());
+    // Not as a plain file.
+    assert!(check_removable_similar(&RemoveRequest {
+        folder: false,
+        ..req.clone()
+    })
+    .is_err());
+    // Keeping a folder works too, compared by its contents.
+    let backup = folders.iter().find(|f| f.path.contains("backup")).unwrap();
+    assert!(check_removable_similar(&RemoveRequest {
+        keep_path: backup.path.clone(),
+        keep_size: Some(backup.size),
+        keep_modified: backup.modified,
+        ..req.clone()
+    })
+    .is_ok());
+    // A new file in the folder, or a subfolder: refused.
+    put(d, "audio/Frank Herbert - Dune/03.mp3", 100);
+    assert!(check_removable_similar(&req).is_err());
+    std::fs::remove_file(d.join("audio/Frank Herbert - Dune/03.mp3")).unwrap();
+    std::fs::create_dir(d.join("audio/Frank Herbert - Dune/sub")).unwrap();
+    assert!(check_removable_similar(&req).is_err());
 }

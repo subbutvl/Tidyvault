@@ -25,6 +25,10 @@ pub struct RemoveRequest {
     /// (similar files); exact duplicates compare against `size`.
     #[serde(default)]
     pub keep_size: Option<u64>,
+    /// `path` is a folder (a multi-file audiobook) to remove as a whole. Its size and
+    /// modified time are those of all files directly in it; it must hold no folders.
+    #[serde(default)]
+    pub folder: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +55,46 @@ pub fn check_removable(req: &RemoveRequest) -> Result<(), String> {
 /// Like [`check_removable`], but for a similar file (another format or quality): the kept
 /// copy must still be there and unchanged, but it need not be the same size.
 pub fn check_removable_similar(req: &RemoveRequest) -> Result<(), String> {
+    if req.folder {
+        return check_removable_folder(req);
+    }
     check_removable_inner(req, false)
+}
+
+/// A folder of audiobook chapters: removed whole only if it holds exactly what the search saw
+/// (same total size and latest change, no subfolders), and the copy being kept is unchanged.
+fn check_removable_folder(req: &RemoveRequest) -> Result<(), String> {
+    let (path, keep) = (Path::new(&req.path), Path::new(&req.keep_path));
+    if path == keep || keep.starts_with(path) || path.starts_with(keep) {
+        return Err("the folder to remove holds, or is inside, the copy to keep".into());
+    }
+    if crate::fileid::is_network_path(path) {
+        return Err(
+            "on a network drive, which has no Recycle Bin; remove it by hand if you are sure"
+                .into(),
+        );
+    }
+    let stats = crate::walk::folder_stats(path).ok_or("folder not found")?;
+    if stats.has_subfolders {
+        return Err("the folder now holds other folders; nothing was removed".into());
+    }
+    if stats.size != req.size || (req.modified.is_some() && stats.modified != req.modified) {
+        return Err("folder changed since the search; search again first".into());
+    }
+    let (keep_size, keep_modified) = match std::fs::metadata(keep) {
+        Ok(m) if m.is_dir() => {
+            let s = crate::walk::folder_stats(keep).ok_or("the copy being kept can't be read")?;
+            (s.size, s.modified)
+        }
+        Ok(m) if m.is_file() => (m.len(), modified_ms(&m)),
+        _ => return Err("the copy being kept no longer exists; nothing was removed".into()),
+    };
+    if req.keep_size.is_some_and(|n| n != keep_size)
+        || (req.keep_modified.is_some() && keep_modified != req.keep_modified)
+    {
+        return Err("the copy being kept has changed; nothing was removed".into());
+    }
+    Ok(())
 }
 
 fn check_removable_inner(req: &RemoveRequest, same_size: bool) -> Result<(), String> {
@@ -173,7 +216,23 @@ pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<Acti
 /// Send files that Similar files matched to the Recycle Bin, keeping `keep_path` (another
 /// format or quality of the same work). Logged like any recycle, so it can be undone.
 pub fn recycle_similar(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<ActionOutcome> {
-    run_batch(
+    // Files inside folders that go, so the cache can forget them too.
+    let inside: Vec<(String, Vec<String>)> = reqs
+        .iter()
+        .filter(|r| r.folder)
+        .map(|r| {
+            let files = crate::walk::folder_stats(Path::new(&r.path))
+                .map(|s| {
+                    s.files
+                        .iter()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (r.path.clone(), files)
+        })
+        .collect();
+    let outcomes = run_batch(
         reqs,
         ActionKind::Recycle,
         cache,
@@ -183,7 +242,13 @@ pub fn recycle_similar(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<ActionO
                 .map(|_| true)
                 .map_err(|e| e.to_string())
         },
-    )
+    );
+    for (dir, files) in inside {
+        if outcomes.iter().any(|o| o.ok && o.path == dir) {
+            let _ = cache.forget(&files);
+        }
+    }
+    outcomes
 }
 
 /// Replace each duplicate with a hard link to its kept copy: every path keeps working, but

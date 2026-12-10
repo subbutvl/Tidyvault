@@ -88,6 +88,12 @@ pub struct SimilarFile {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    /// `path` is a folder of audiobook chapters, taken as one copy.
+    #[serde(default)]
+    pub folder: bool,
+    /// Chapters in a folder.
+    #[serde(default)]
+    pub file_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -851,16 +857,45 @@ where
         result.files_scanned = files.len() as u64;
         result.cancelled = cancelled;
 
-        // Audio: only whole audiobooks in one file (M4B, or the only audio file in its
-        // folder). Matching the parts of a multi-file audiobook would pair every chapter.
+        // Audio: whole audiobooks in one file (M4B, or the only audio file in its folder),
+        // and folders of chapters taken as one book (see `folder_item`). Chapters are never
+        // matched one by one, which would pair every chapter with every other.
         let mut audio_per_dir: HashMap<String, usize> = HashMap::new();
+        let mut chapters: BTreeMap<String, (PathBuf, Vec<&crate::walk::Found>)> = BTreeMap::new();
+        let mut single_books: HashSet<String> = HashSet::new();
         for f in &files {
             if category_of(&f.path) == "audio" {
                 if let Some(p) = f.path.parent() {
-                    *audio_per_dir.entry(path_key(p)).or_default() += 1;
+                    let k = path_key(p);
+                    *audio_per_dir.entry(k.clone()).or_default() += 1;
+                    let ext = f
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ext == "m4b" || ext == "aax" {
+                        single_books.insert(k.clone());
+                    }
+                    chapters
+                        .entry(k)
+                        .or_insert_with(|| (p.to_path_buf(), Vec::new()))
+                        .1
+                        .push(f);
                 }
             }
         }
+        // A folder of chapters: two or more audio files and no M4B (a folder of M4Bs holds
+        // separate books).
+        let chapters: Vec<(PathBuf, Vec<&crate::walk::Found>)> = if cats.contains(&"audio") {
+            chapters
+                .into_iter()
+                .filter(|(k, (_, list))| list.len() >= 2 && !single_books.contains(k))
+                .map(|(_, v)| v)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let wanted = |p: &Path| -> Option<&'static str> {
             let c = category_of(p);
             if !cats.contains(&c) {
@@ -902,12 +937,18 @@ where
             (files.len() + picture_files.len()) as u64,
             Ordering::Relaxed,
         );
-        let wanted_files: Vec<(&Path, u64, Option<i64>, &str)> = files
+        let mut wanted_files: Vec<(&Path, u64, Option<i64>, &str)> = files
             .iter()
             .filter_map(|f| Some((f.path.as_path(), f.size, f.modified, by_title(&f.path)?)))
             .collect();
+        wanted_files.extend(
+            chapters
+                .iter()
+                .flat_map(|(_, list)| list.iter())
+                .map(|f| (f.path.as_path(), f.size, f.modified, "audio")),
+        );
         let reader = MetaReader::new(cache.as_deref(), &wanted_files);
-        let items: Vec<Item> = if result.cancelled {
+        let mut items: Vec<Item> = if result.cancelled {
             Vec::new()
         } else {
             pool.install(|| {
@@ -931,6 +972,24 @@ where
                     .collect()
             })
         };
+        if !result.cancelled && !cancel.load(Ordering::Relaxed) {
+            let folders: Vec<Item> = pool.install(|| {
+                chapters
+                    .par_iter()
+                    .filter_map(|(dir, list)| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let metas: Vec<FileMeta> = list
+                            .iter()
+                            .map(|f| reader.read(&f.path, f.size, f.modified, "audio"))
+                            .collect();
+                        folder_item(dir, list, &metas)
+                    })
+                    .collect()
+            });
+            items.extend(folders);
+        }
         reader.finish(cache.as_deref_mut());
 
         // ---- 2b. Fingerprint pictures and comic covers ---------------------------------
@@ -1143,6 +1202,80 @@ where
     Ok(result)
 }
 
+/// A folder of audiobook chapters as one copy of a book. Its title and author are the ones
+/// most of its chapters carry in their tags (the album), else read from the folder's name;
+/// its length is the sum of the chapters'. Folders that hold other folders are left out,
+/// since removing one would take those too.
+fn folder_item(dir: &Path, chapters: &[&crate::walk::Found], metas: &[FileMeta]) -> Option<Item> {
+    let stats = crate::walk::folder_stats(dir)?;
+    if stats.has_subfolders {
+        return None;
+    }
+    // A value most chapters share (at least two, and half of them): an album or author.
+    // Per-track titles all differ, so they never become the book's title.
+    let chapters_n = metas.len();
+    let most_common = |values: Vec<String>| -> Option<String> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for v in values {
+            *counts.entry(v).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .filter(|(_, n)| *n >= 2 && n * 2 >= chapters_n)
+            .map(|(v, _)| v)
+    };
+    let tagged: Vec<&FileMeta> = metas
+        .iter()
+        .filter(|m| m.source == MetaSource::Tags)
+        .collect();
+    let name = dir.file_name()?.to_string_lossy().into_owned();
+    let from_name = crate::metadata::parse_name(&name, "audio");
+    let title = most_common(tagged.iter().filter_map(|m| m.title.clone()).collect())
+        .or(from_name.title.clone())
+        .unwrap_or_else(|| name.clone());
+    let author =
+        most_common(tagged.iter().filter_map(|m| m.author.clone()).collect()).or(from_name.author);
+    let year = tagged.iter().find_map(|m| m.year).or(from_name.year);
+    let duration_ms = metas
+        .iter()
+        .map(|m| m.duration_ms)
+        .sum::<Option<u64>>()
+        .filter(|d| *d > 0);
+    let key = title_key(&title, "audio");
+    if key.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return None;
+    }
+    let format = chapters
+        .first()?
+        .path
+        .extension()
+        .map(|e| e.to_string_lossy().to_uppercase())
+        .unwrap_or_default();
+    Some(Item {
+        file: SimilarFile {
+            path: dir.to_string_lossy().into_owned(),
+            size: stats.size,
+            modified: stats.modified,
+            format,
+            title: Some(title),
+            author: author.clone(),
+            year,
+            quality: None,
+            from_tags: !tagged.is_empty(),
+            file_id: None,
+            duration_ms,
+            width: None,
+            height: None,
+            folder: true,
+            file_count: Some(chapters.len() as u32),
+        },
+        category: "audio",
+        key,
+        authors: author.as_deref().map(author_words).unwrap_or_default(),
+    })
+}
+
 /// How many separate copies: hard links of one file count once.
 fn distinct_copies<'a>(files: impl Iterator<Item = &'a SimilarFile>) -> usize {
     let mut ids = HashSet::new();
@@ -1177,6 +1310,8 @@ fn plain_file(f: &crate::walk::Found) -> SimilarFile {
         duration_ms: None,
         width: None,
         height: None,
+        folder: false,
+        file_count: None,
     }
 }
 
@@ -1368,6 +1503,8 @@ fn make_item(
             duration_ms: meta.duration_ms,
             width: None,
             height: None,
+            folder: false,
+            file_count: None,
         },
         category,
         key,
@@ -1438,6 +1575,42 @@ mod tests {
         );
         assert_eq!(video_quality("Arrival 2016").as_deref(), None);
         assert!(resolution_rank(Some("2160p Remux")) > resolution_rank(Some("1080p")));
+    }
+
+    #[test]
+    fn folder_titles_come_from_shared_tags_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Frank Herbert - Dune");
+        std::fs::create_dir(&dir).unwrap();
+        let mut found = Vec::new();
+        for n in ["01.mp3", "02.mp3", "03.mp3"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+            found.push(crate::walk::Found {
+                path: dir.join(n),
+                size: 1,
+                modified: None,
+            });
+        }
+        let refs: Vec<&crate::walk::Found> = found.iter().collect();
+        let tag = |title: &str| FileMeta {
+            title: Some(title.into()),
+            author: Some("Frank Herbert".into()),
+            source: MetaSource::Tags,
+            ..Default::default()
+        };
+        // Every chapter has its own track title: the folder name gives the book's title.
+        let metas = vec![tag("Prologue"), tag("Arrakis"), tag("The Desert")];
+        let item = folder_item(&dir, &refs, &metas).unwrap();
+        assert_eq!(item.file.title.as_deref(), Some("Dune"));
+        assert_eq!(item.file.author.as_deref(), Some("Frank Herbert"));
+        // An album most chapters share wins.
+        let metas = vec![
+            tag("Dune (Unabridged)"),
+            tag("Dune (Unabridged)"),
+            tag("Bonus"),
+        ];
+        let item = folder_item(&dir, &refs, &metas).unwrap();
+        assert_eq!(item.file.title.as_deref(), Some("Dune (Unabridged)"));
     }
 
     #[test]

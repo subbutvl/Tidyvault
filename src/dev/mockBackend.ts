@@ -177,6 +177,7 @@ function mockSimilar(): SimilarResult {
     group(4, "audio", "Children of Dune · Frank Herbert", "same title and author", [
       sf("D:\\Audiobooks\\Frank Herbert\\Children of Dune.m4b", 610, 100, { title: "Children of Dune", author: "Frank Herbert", fromTags: true }),
       sf("E:\\Backup\\Frank Herbert - Children of Dune.m4b", 480, 1500, { title: "Children of Dune", author: "Frank Herbert" }),
+      sf("F:\\Old rips\\Children of Dune (MP3)", 720, 2500, { title: "Children of Dune", author: "Frank Herbert", format: "MP3", folder: true, fileCount: 42, fromTags: true }),
     ], 0),
     { ...group(5, "ebooks", "The Shawshank Redemption · Stephen King", "similar title and author", [
       sf("D:\\Ebooks\\Stephen King\\The Shawshank Redemption.epub", 0.4, 300, { title: "The Shawshank Redemption", author: "Stephen King", fromTags: true }),

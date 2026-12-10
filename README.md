@@ -73,8 +73,11 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
   - Comics with the same series and issue (`Saga 012 (2013).cbr` and `Saga #12.cbz`).
   - Movies with the same title and year in other qualities (2160p / 1080p / 720p), and TV episodes
     with the same show and `S01E02` / `1x02`.
-  - Single-file audiobooks (M4B, or the only audio file in a folder) with the same title. Chapters
-    of one audiobook are never matched with each other.
+  - Audiobooks with the same title, whether one file (M4B, or the only audio file in a folder) or
+    a folder of chapters (MP3…), so an M4B also matches an old MP3 rip of the same book. A folder
+    is one copy: its title and author come from most chapters' tags (else the folder name), its
+    length is the sum of the chapters, and removing it sends the whole folder to the Recycle Bin.
+    Folders that hold other folders are left out. Chapters are never matched with each other.
   - Titles with a small typo or the words in another order still match (`Shawshank Redemtion`);
     these sets are marked "similar title" so you check them first. Numbers must match exactly,
     so sequels and volumes (`Saw II` / `Saw III`) never merge.
