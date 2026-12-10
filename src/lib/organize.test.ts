@@ -96,7 +96,7 @@ describe("plan helpers", () => {
 
   it("builds requests only for ticked moves", () => {
     const reqs = buildMoveRequests(plan.moves, new Set(["D:\\In\\a.epub", "D:\\Library\\c.epub"]));
-    expect(reqs).toEqual([{ from: "D:\\In\\a.epub", to: "D:\\Library\\a.epub", size: 10, modified: 1 }]);
+    expect(reqs).toEqual([{ from: "D:\\In\\a.epub", to: "D:\\Library\\a.epub", size: 10, modified: 1, with: null }]);
   });
 
   it("moves subtitles and covers only with their file", () => {
@@ -108,6 +108,7 @@ describe("plan helpers", () => {
     ];
     const all = new Set(moves.map((x) => x.from));
     expect(buildMoveRequests(moves, all)).toHaveLength(4);
+    expect(buildMoveRequests(moves, all)[1].with).toBe("D:\\In\\Arrival.mkv");
     const off = toggleMove(moves, all, "D:\\In\\Arrival.mkv");
     expect([...off]).toEqual(["D:\\In\\b.pdf"]);
     const back = toggleMove(moves, off, "D:\\In\\Arrival.mkv");

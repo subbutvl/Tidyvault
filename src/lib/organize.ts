@@ -175,7 +175,7 @@ export function toggleMove(moves: PlannedMove[], selected: Set<string>, path: st
 export function buildMoveRequests(moves: PlannedMove[], selected: Set<string>): MoveRequest[] {
   return moves
     .filter((m) => m.status === "move" && selected.has(m.from) && (!m.sidecarOf || selected.has(m.sidecarOf)))
-    .map((m) => ({ from: m.from, to: m.to, size: m.size, modified: m.modified }));
+    .map((m) => ({ from: m.from, to: m.to, size: m.size, modified: m.modified, with: m.sidecarOf ?? null }));
 }
 
 /** After applying: moved rows become "in place" at their new path. */

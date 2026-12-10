@@ -149,6 +149,8 @@ export interface MoveRequest {
   to: string;
   size: number;
   modified: number | null;
+  /** A sidecar's file: it only moves if that file moved. */
+  with: string | null;
 }
 
 export interface ApplyProgress {

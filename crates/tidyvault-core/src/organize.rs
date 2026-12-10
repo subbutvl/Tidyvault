@@ -789,6 +789,14 @@ pub fn find_sidecars(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+    // Count every movie/book/comic/audio file here, not only the ones being organized: a
+    // folder-level poster belongs to the folder's one item only if there really is one.
+    let media_here = entries
+        .iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| MAIN_CATEGORIES.contains(&category_of(&e.path())))
+        .count();
     let stems: Vec<String> = mains
         .iter()
         .map(|m| {
@@ -799,7 +807,7 @@ pub fn find_sidecars(
         .collect();
     let main_keys: HashSet<String> = mains.iter().map(|m| path_key(m)).collect();
     let mut out = Vec::new();
-    for e in entries.flatten() {
+    for e in entries {
         let path = e.path();
         let Ok(meta) = e.metadata() else { continue };
         if !meta.is_file() || main_keys.contains(&path_key(&path)) {
@@ -834,7 +842,7 @@ pub fn find_sidecars(
                 .map(|(b, _)| name[b..].to_string())
                 .unwrap_or_default();
             out.push((path, i, SidecarName::Suffix(suffix)));
-        } else if mains.len() == 1 {
+        } else if mains.len() == 1 && media_here == 1 {
             let stem = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_lowercase())
@@ -964,6 +972,10 @@ pub struct MoveRequest {
     /// Size and modified time from the plan; the file is skipped if either changed.
     pub size: u64,
     pub modified: Option<i64>,
+    /// For a subtitle, `.nfo` or cover: the `from` path of the file it goes with. It only
+    /// moves if that file moved in the same batch, so the two never end up apart.
+    #[serde(default)]
+    pub with: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1098,15 +1110,28 @@ where
             .collect();
     }
     let batch = now_ms();
-    let mut outcomes = Vec::with_capacity(reqs.len());
+    let mut outcomes: Vec<Option<ActionOutcome>> = vec![None; reqs.len()];
     let mut moved: Vec<&Path> = Vec::new();
-    for (i, req) in reqs.iter().enumerate() {
-        on_progress(i, reqs.len(), &req.from);
-        let r =
-            check_movable(req).and_then(|_| move_file(Path::new(&req.from), Path::new(&req.to)));
+    let mut moved_keys: HashSet<String> = HashSet::new();
+    // Files first, then the sidecars that go with them.
+    let mut order: Vec<usize> = (0..reqs.len()).collect();
+    order.sort_by_key(|&i| reqs[i].with.is_some());
+    for (n, &i) in order.iter().enumerate() {
+        let req = &reqs[i];
+        on_progress(n, reqs.len(), &req.from);
+        let main_ok = req
+            .with
+            .as_deref()
+            .is_none_or(|m| moved_keys.contains(&path_key(Path::new(m))));
+        let r = if main_ok {
+            check_movable(req).and_then(|_| move_file(Path::new(&req.from), Path::new(&req.to)))
+        } else {
+            Err("its file was not moved, so this stays next to it".into())
+        };
         let r = match r {
             Ok(how) => {
                 moved.push(Path::new(&req.from));
+                moved_keys.insert(path_key(Path::new(&req.from)));
                 let entry = LogEntry {
                     kind: ActionKind::Move,
                     path: &req.from,
@@ -1125,7 +1150,7 @@ where
             }
             Err(e) => Err(e),
         };
-        outcomes.push(ActionOutcome {
+        outcomes[i] = Some(ActionOutcome {
             path: req.from.clone(),
             ok: r.is_ok(),
             error: r.err(),
@@ -1135,7 +1160,7 @@ where
     if !remove_empty_in.is_empty() {
         remove_empty_parents(&moved, remove_empty_in);
     }
-    outcomes
+    outcomes.into_iter().flatten().collect()
 }
 
 #[cfg(test)]

@@ -215,6 +215,7 @@ fn plans_moves_and_undoes() {
             to: m.to.clone(),
             size: m.size,
             modified: m.modified,
+            with: None,
         })
         .collect();
     assert_eq!(reqs.len(), 4);
@@ -286,6 +287,7 @@ fn refuses_changed_files_and_never_overwrites() {
             to: m.to.clone(),
             size: m.size,
             modified: m.modified,
+            with: None,
         })
         .collect();
     let mut cache = Cache::open_in_memory().unwrap();
@@ -324,6 +326,7 @@ fn moves_across_drives_when_available() {
         to: to.to_string_lossy().into(),
         size: meta.len(),
         modified: None,
+        with: None,
     };
     let mut cache = Cache::open_in_memory().unwrap();
     let out = apply_moves(&[req], &[], &mut cache, |_, _, _| {});
@@ -498,6 +501,7 @@ fn subtitles_and_covers_move_with_their_file() {
             to: m.to.clone(),
             size: m.size,
             modified: m.modified,
+            with: m.sidecar_of.clone(),
         })
         .collect();
     let mut cache = Cache::open_in_memory().unwrap();
@@ -579,10 +583,75 @@ fn file_information_is_cached_between_previews() {
         to: book.to.clone(),
         size: book.size,
         modified: book.modified,
+        with: None,
     };
     assert!(apply_moves(&[req], &[], &mut cache, |_, _, _| {})[0].ok);
     let moved = cache
         .cached_metadata(&[(book.to.as_str(), m.len(), mtime, "ebooks")])
         .unwrap();
     assert_eq!(moved.len(), 1);
+}
+
+#[test]
+fn sidecars_stay_with_their_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Downloads");
+    let dst = tmp.path().join("Library");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("Arrival.2016.mkv"), b"movie").unwrap();
+    std::fs::write(src.join("Arrival.2016.srt"), b"subs").unwrap();
+    // Another item in the folder, even one no rule looks at: poster.jpg is not the movie's.
+    std::fs::write(src.join("Some Book.epub"), b"book").unwrap();
+    std::fs::write(src.join("poster.jpg"), b"jpg").unwrap();
+    let o = OrganizeOptions {
+        roots: vec![src.clone()],
+        target_root: dst.clone(),
+        templates: [(
+            "video".to_string(),
+            "Movies/{title} ({year})/{title} ({year})".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+        extensions: vec!["mkv".into()],
+        ..Default::default()
+    };
+    let plan = plan_organize(&o, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(
+        plan.moves.iter().any(|m| m.from.ends_with(".srt")),
+        "{:?}",
+        plan.moves
+    );
+    assert!(
+        !plan.moves.iter().any(|m| m.from.ends_with("poster.jpg")),
+        "{:?}",
+        plan.moves
+    );
+
+    // The movie changes after the preview, so it is skipped, and its subtitle stays too.
+    let reqs: Vec<MoveRequest> = plan
+        .moves
+        .iter()
+        .filter(|m| m.status == PlanStatus::Move)
+        .map(|m| MoveRequest {
+            from: m.from.clone(),
+            to: m.to.clone(),
+            size: m.size,
+            modified: m.modified,
+            with: m.sidecar_of.clone(),
+        })
+        .collect();
+    std::fs::write(src.join("Arrival.2016.mkv"), b"re-encoded movie").unwrap();
+    let mut cache = Cache::open_in_memory().unwrap();
+    // Sidecar listed first on purpose: files are still handled before their sidecars.
+    let mut reversed = reqs.clone();
+    reversed.reverse();
+    let out = apply_moves(&reversed, &[], &mut cache, |_, _, _| {});
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|o| !o.ok), "{out:?}");
+    assert!(
+        out[0].path.ends_with(".srt"),
+        "outcomes keep the request order"
+    );
+    assert!(src.join("Arrival.2016.srt").exists());
 }
