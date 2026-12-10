@@ -190,3 +190,138 @@ fn comics_with_the_same_cover_match_when_names_do_not() {
     .unwrap();
     assert!(res.groups.is_empty());
 }
+
+/// A JPEG whose EXIF says "turn me a quarter clockwise to show me" (orientation 6).
+fn jpeg_with_orientation(img: &RgbImage, orientation: u16) -> Vec<u8> {
+    let jpeg = encode(img, ImageFormat::Jpeg);
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II*\0");
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // one entry
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+    tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&[0, 0]);
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(&tiff);
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn turned_and_mirrored_copies_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let a = picture(400, 300, 0);
+    save(&d.join("a original.png"), &encode(&a, ImageFormat::Png));
+    // Stored on its side, with EXIF saying how to show it: the same picture as shown.
+    let sideways = image::imageops::rotate270(&a);
+    save(
+        &d.join("b camera.jpg"),
+        &jpeg_with_orientation(&sideways, 6),
+    );
+    // Really turned, and mirrored.
+    save(
+        &d.join("c turned.png"),
+        &encode(&image::imageops::rotate90(&a), ImageFormat::Png),
+    );
+    save(
+        &d.join("d mirrored.jpg"),
+        &encode(&image::imageops::flip_horizontal(&a), ImageFormat::Jpeg),
+    );
+    save(
+        &d.join("e other.png"),
+        &encode(&picture(400, 300, 1), ImageFormat::Png),
+    );
+
+    let opts = SimilarOptions {
+        roots: vec![d.to_path_buf()],
+        categories: vec!["images".into()],
+        ..Default::default()
+    };
+    let res = find_similar(&opts, &AtomicBool::new(false), |_| {}).unwrap();
+    let names = |g: &tidyvault_core::similar::SimilarGroup| {
+        let mut v: Vec<String> = g.files.iter().map(|f| name(&f.path)).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        res.groups.len(),
+        1,
+        "{:?}",
+        res.groups.iter().map(names).collect::<Vec<_>>()
+    );
+    let g = &res.groups[0];
+    assert_eq!(
+        names(g),
+        vec![
+            "a original.png",
+            "b camera.jpg",
+            "c turned.png",
+            "d mirrored.jpg"
+        ]
+    );
+    assert_eq!(g.reason, "same picture, turned or mirrored");
+    let camera = g
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("b camera.jpg"))
+        .unwrap();
+    assert_eq!(
+        (camera.width, camera.height),
+        (Some(400), Some(300)),
+        "shown upright"
+    );
+
+    // Without turned matching, only the upright copies match.
+    let res = find_similar(
+        &SimilarOptions {
+            match_turned: false,
+            ..opts
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(res.groups.len(), 1);
+    assert_eq!(
+        names(&res.groups[0]),
+        vec!["a original.png", "b camera.jpg"]
+    );
+    assert_ne!(res.groups[0].reason, "same picture, turned or mirrored");
+}
+
+#[test]
+fn sets_marked_not_a_match_stay_hidden() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let a = picture(300, 200, 2);
+    save(&d.join("one.png"), &encode(&a, ImageFormat::Png));
+    save(&d.join("two.jpg"), &encode(&a, ImageFormat::Jpeg));
+    let opts = SimilarOptions {
+        roots: vec![d.to_path_buf()],
+        ..Default::default()
+    };
+    let mut cache = Cache::open_in_memory().unwrap();
+    let run = |cache: &mut Cache| {
+        find_similar_cached(&opts, Some(cache), &AtomicBool::new(false), |_| {}).unwrap()
+    };
+    let res = run(&mut cache);
+    assert_eq!(res.groups.len(), 1);
+    let paths: Vec<String> = res.groups[0].files.iter().map(|f| f.path.clone()).collect();
+    cache.dismiss_set(&paths, 1).unwrap();
+    let res = run(&mut cache);
+    assert!(res.groups.is_empty());
+    assert_eq!(res.hidden_sets, 1);
+    // A third copy brings the set back, with all three.
+    save(&d.join("three.png"), &encode(&a, ImageFormat::Png));
+    let res = run(&mut cache);
+    assert_eq!(res.groups.len(), 1);
+    assert_eq!(res.groups[0].files.len(), 3);
+    cache.clear_dismissed().unwrap();
+}

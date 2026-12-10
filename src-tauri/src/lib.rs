@@ -126,6 +126,28 @@ async fn recycle_similar_files(
         .map_err(|e| e.to_string())
 }
 
+/// Remember that these files are not copies of each other, so the set stays hidden.
+#[tauri::command]
+fn dismiss_similar(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    state
+        .open_cache()?
+        .dismiss_set(&paths, now)
+        .map_err(|e| e.to_string())
+}
+
+/// Show every set marked "not a match" again in later searches.
+#[tauri::command]
+fn clear_dismissed(state: State<'_, AppState>) -> Result<usize, String> {
+    state
+        .open_cache()?
+        .clear_dismissed()
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ApplyProgress {
@@ -262,6 +284,8 @@ pub fn run() {
             apply_organize,
             find_similar,
             recycle_similar_files,
+            dismiss_similar,
+            clear_dismissed,
             recycle_files,
             link_files,
             list_history,

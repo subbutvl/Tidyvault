@@ -170,6 +170,8 @@ export interface SimilarOptions {
   compareCovers: boolean;
   /** How many of 64 fingerprint bits two pictures may differ in. */
   pictureDistance: number;
+  /** Also match turned or mirrored copies of a picture. */
+  matchTurned: boolean;
 }
 
 export interface SimilarFile {
@@ -210,4 +212,6 @@ export interface SimilarResult {
   elapsedMs: number;
   errors: string[];
   errorCount: number;
+  /** Sets left out because they were marked "not a match" earlier. */
+  hiddenSets?: number;
 }

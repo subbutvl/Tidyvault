@@ -83,12 +83,15 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
     film with the same name) are split into separate sets.
   - Images that are the same picture at another size, quality or format (JPG, PNG, WEBP, GIF,
     BMP, TIFF), matched by how they look, with a small thumbnail of each. **Picture match** sets
-    how close they must be. Rotated, mirrored or heavily cropped copies, and HEIC/RAW photos,
-    are not matched.
+    how close they must be. Photos are turned upright as the camera recorded (EXIF), and turned
+    or mirrored copies match too (**Also match turned or mirrored pictures**). Heavily cropped
+    copies and HEIC/RAW photos are not matched.
   - Comics (CBZ) with the same cover, even when their names say nothing (`pg_upload_final.cbz`).
     Only comics that no title matched are compared this way, and covers must match closely,
     since covers of one series share a layout. Turn it off with **Also compare comic covers**.
   - Picture fingerprints are kept in the cache, so searching the same folders again is fast.
+  - **Not a match** hides a set that isn't really copies, in this search and later ones. It comes
+    back only if another matching file turns up. **Show them again** forgets those choices.
   - It only suggests: nothing is ticked for you. Each set shows a suggested copy to keep (best
     quality, then EPUB / CBZ / M4B, then the largest), which you can change with ★. Ticked files go
     to the Recycle Bin after a confirmation, the kept copy must still be there and unchanged, and

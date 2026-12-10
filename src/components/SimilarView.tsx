@@ -139,6 +139,28 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
     });
   }
 
+  async function notAMatch(g: SimilarGroup) {
+    try {
+      await api.dismissSimilar(g.files.map((f) => f.path));
+      setGroups((gs) => gs.filter((x) => x.id !== g.id));
+      const gone = new Set(g.files.map((f) => f.path));
+      setTicked((t) => new Set([...t].filter((p) => !gone.has(p))));
+      setResult((r) => (r ? { ...r, hiddenSets: (r.hiddenSets ?? 0) + 1 } : r));
+      setNotice(`"${g.label}" is hidden and won't be shown again unless another copy turns up.`);
+    } catch (e) {
+      setNotice(`Could not hide the set: ${e}`);
+    }
+  }
+
+  async function showHiddenAgain() {
+    try {
+      await api.clearDismissed();
+      await search();
+    } catch (e) {
+      setNotice(`Could not show hidden sets: ${e}`);
+    }
+  }
+
   async function recycle(reqs: RemoveRequest[]) {
     setBusy(true);
     try {
@@ -253,6 +275,15 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
                 ))}
               </select>
             </label>
+            <label className="check" title="For example a photo saved sideways, or a scan flipped left to right">
+              <input
+                type="checkbox"
+                checked={s.matchTurned}
+                disabled={!s.kinds.includes("images")}
+                onChange={(e) => set({ matchTurned: e.target.checked })}
+              />
+              Also match turned or mirrored pictures
+            </label>
             <label className="check" title="Finds the same comic under a name that says nothing (CBZ only)">
               <input
                 type="checkbox"
@@ -264,8 +295,9 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
             </label>
           </div>
           <p className="hint">
-            Pictures are compared by a small fingerprint of how they look, kept for next time. Rotated, mirrored or
-            heavily cropped copies are not found. HEIC and RAW photos, and CBR comics, are skipped.
+            Pictures are compared by a small fingerprint of how they look, kept for next time. Photos are turned
+            upright as the camera recorded. Heavily cropped copies are not found. HEIC and RAW photos, and CBR comics,
+            are skipped.
           </p>
         </section>
 
@@ -344,6 +376,14 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
         </div>
       )}
       {notice && <div className="notice">{notice}</div>}
+      {(r.hiddenSets ?? 0) > 0 && (
+        <div className="hint hidden-sets">
+          {plural(r.hiddenSets!, "set")} marked "not a match" {r.hiddenSets === 1 ? "is" : "are"} hidden.{" "}
+          <button className="link" title='Forgets every "not a match" choice and searches again' onClick={showHiddenAgain}>
+            Show them again
+          </button>
+        </div>
+      )}
       <div className="toolbar card">
         <label className="field inline">
           Show
@@ -405,6 +445,13 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
                   {plural(g.files.length, "file")} · {formatBytes(g.extraBytes)} besides the suggested copy
                 </span>
                 <span className="spacer" />
+                <button
+                  className="link"
+                  title="These are different files: hide this set now and in later searches"
+                  onClick={() => notAMatch(g)}
+                >
+                  Not a match
+                </button>
                 <button className="link" onClick={() => tickOthers(g, !allTicked)}>
                   {allTicked ? "Untick all" : "Tick all but kept"}
                 </button>

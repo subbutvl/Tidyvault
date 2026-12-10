@@ -28,6 +28,8 @@ export const api = {
     invoke<ActionOutcome[]>("apply_organize", { requests, removeEmptyIn }),
   findSimilar: (options: SimilarOptions) => invoke<SimilarResult>("find_similar", { options }),
   recycleSimilar: (requests: RemoveRequest[]) => invoke<ActionOutcome[]>("recycle_similar_files", { requests }),
+  dismissSimilar: (paths: string[]) => invoke<void>("dismiss_similar", { paths }),
+  clearDismissed: () => invoke<number>("clear_dismissed"),
   listHistory: (limit = 50) => invoke<HistoryBatch[]>("list_history", { limit }),
   undoBatch: (batchId: number) => invoke<ActionOutcome[]>("undo_batch", { batchId }),
   revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
