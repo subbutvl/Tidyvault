@@ -244,3 +244,68 @@ fn similar_removal_keeps_a_different_sized_copy() {
     let changed = RemoveRequest { size: 299, ..req };
     assert!(check_removable_similar(&changed).is_err());
 }
+
+/// A minimal MP4 that says it lasts `secs` seconds.
+fn mp4(secs: u32) -> Vec<u8> {
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&600u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&(secs * 600).to_be_bytes());
+    let mut out = Vec::new();
+    out.extend_from_slice(&(16 + mvhd.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"moov");
+    out.extend_from_slice(&(8 + mvhd.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"mvhd");
+    out.extend_from_slice(&mvhd);
+    out
+}
+
+#[test]
+fn close_titles_match_and_lengths_split() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let put_bytes = |rel: &str, b: Vec<u8>| {
+        let p = d.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b).unwrap();
+    };
+    // A typo in one copy's name.
+    put(d, "books/Stephen King - The Shawshank Redemption.epub", 100);
+    put(d, "old/Stephen King - Shawshank Redemtion.pdf", 300);
+    // Sequels never merge.
+    put(d, "movies/Saw II (2005).mkv", 10);
+    put(d, "movies/Saw III (2006).mkv", 10);
+    // Same title and year: two copies of the theatrical cut and one much longer cut.
+    put_bytes("movies/Blade Runner (1982) 1080p.mp4", mp4(117 * 60));
+    put_bytes("x/Blade Runner (1982) 720p.mp4", mp4(117 * 60 + 20));
+    put_bytes("y/Blade Runner (1982) Final Cut.mp4", mp4(140 * 60));
+
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let find = |name: &str| {
+        res.groups
+            .iter()
+            .find(|g| g.files.iter().any(|f| f.path.ends_with(name)))
+    };
+    let books = find("Shawshank Redemtion.pdf").expect("typo matched");
+    assert_eq!(books.files.len(), 2);
+    assert!(books.fuzzy);
+    assert!(
+        books.reason.starts_with("similar title"),
+        "{}",
+        books.reason
+    );
+    assert!(find("Saw II (2005).mkv").is_none());
+    let br = find("Blade Runner (1982) 1080p.mp4").expect("same cut matched");
+    assert_eq!(br.files.len(), 2, "{:?}", br.files);
+    assert!(br.reason.ends_with("same length"), "{}", br.reason);
+    assert_eq!(br.files[0].duration_ms, Some(117 * 60 * 1000));
+    assert!(!br.fuzzy);
+    assert!(find("Final Cut.mp4").is_none());
+}

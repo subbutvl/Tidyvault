@@ -62,6 +62,9 @@ pub struct SimilarFile {
     /// Some of the information came from inside the file rather than its name.
     pub from_tags: bool,
     pub file_id: Option<String>,
+    /// Play length of a movie or audiobook, when its container says.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +82,9 @@ pub struct SimilarGroup {
     pub total_bytes: u64,
     /// Bytes used by every file except the suggested one.
     pub extra_bytes: u64,
+    /// The titles are close but not the same (a typo, or words in another order).
+    #[serde(default)]
+    pub fuzzy: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -402,6 +408,249 @@ fn split_by_detail(items: Vec<Item>) -> Vec<Vec<Item>> {
     known
 }
 
+// ---- Close titles --------------------------------------------------------------------------
+
+/// Words that must match exactly: numbers and roman numerals tell sequels and volumes apart
+/// (`Saw II` / `Saw III`), so a one-letter difference there is never a typo.
+fn numbering(title: &str) -> Vec<String> {
+    let mut n: Vec<String> = title
+        .split(' ')
+        .filter(|w| w.chars().all(|c| c.is_ascii_digit()) || is_roman(w))
+        .map(|w| w.trim_start_matches('0').to_string())
+        .collect();
+    n.sort();
+    n
+}
+
+/// A roman numeral written the standard way (`xiii`, `xl`, `mcmlxxxiv`).
+fn is_roman(w: &str) -> bool {
+    const TABLE: &[(u32, &str)] = &[
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let value = |c: char| match c {
+        'i' => 1,
+        'v' => 5,
+        'x' => 10,
+        'l' => 50,
+        'c' => 100,
+        'd' => 500,
+        'm' => 1000,
+        _ => 0,
+    };
+    if w.is_empty() || w.len() > 15 || !w.chars().all(|c| value(c) > 0) {
+        return false;
+    }
+    let vals: Vec<i64> = w.chars().map(value).collect();
+    let mut n: i64 = 0;
+    for (i, v) in vals.iter().enumerate() {
+        if vals.get(i + 1).is_some_and(|next| next > v) {
+            n -= v;
+        } else {
+            n += v;
+        }
+    }
+    if !(1..=3999).contains(&n) {
+        return false;
+    }
+    // Write it back the standard way; only an exact match counts (rules out "iiii", "vx").
+    let mut rest = n as u32;
+    let mut out = String::new();
+    for (v, s) in TABLE {
+        while rest >= *v {
+            out.push_str(s);
+            rest -= v;
+        }
+    }
+    out == w
+}
+
+/// Edit distance (insert, delete, replace) between two short strings, stopping early once
+/// it is above `max`.
+fn edit_distance(a: &str, b: &str, max: usize) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > max {
+        return max + 1;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != cb))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        if cur.iter().min().copied().unwrap_or(0) > max {
+            return max + 1;
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// How many typos a title of this length may have and still match.
+fn allowed_typos(len: usize) -> usize {
+    match len {
+        0..=5 => 0,
+        6..=12 => 1,
+        _ => 2,
+    }
+}
+
+/// True if two title keys are the same work written slightly differently: the same words in
+/// another order, or a typo or two in a longer title. Numbers must match exactly.
+pub fn titles_close(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if numbering(a) != numbering(b) {
+        return false;
+    }
+    let mut wa: Vec<&str> = a.split(' ').collect();
+    let mut wb: Vec<&str> = b.split(' ').collect();
+    wa.sort_unstable();
+    wb.sort_unstable();
+    if wa == wb {
+        return true;
+    }
+    let max = allowed_typos(a.chars().count().min(b.chars().count()));
+    max > 0 && edit_distance(a, b, max) <= max
+}
+
+fn find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+/// Group items by key, then merge groups whose titles are close (same category and the same
+/// issue / episode part). Returns (category, a key, merged from several keys, items).
+fn merge_close_keys(items: Vec<Item>) -> Vec<(&'static str, String, bool, Vec<Item>)> {
+    let mut by_key: BTreeMap<(&'static str, String), Vec<Item>> = BTreeMap::new();
+    for it in items {
+        by_key
+            .entry((it.category, it.key.clone()))
+            .or_default()
+            .push(it);
+    }
+    let keys: Vec<(&'static str, String)> = by_key.keys().cloned().collect();
+    let split = |k: &str| -> (String, String) {
+        match k.split_once('#') {
+            Some((t, rest)) => (t.to_string(), rest.to_string()),
+            None => (k.to_string(), String::new()),
+        }
+    };
+    // Only compare keys that could match: same category, same issue/episode, same numbers,
+    // and the same first three letters (typos at the very start are not caught).
+    let mut buckets: HashMap<(&'static str, String, Vec<String>, String), Vec<usize>> =
+        HashMap::new();
+    let mut by_words: HashMap<(&'static str, String, String), Vec<usize>> = HashMap::new();
+    for (i, (cat, key)) in keys.iter().enumerate() {
+        let (title, rest) = split(key);
+        let prefix: String = title.chars().take(3).collect();
+        buckets
+            .entry((cat, rest.clone(), numbering(&title), prefix))
+            .or_default()
+            .push(i);
+        let mut words: Vec<&str> = title.split(' ').collect();
+        words.sort_unstable();
+        by_words
+            .entry((cat, rest, words.join(" ")))
+            .or_default()
+            .push(i);
+    }
+    let mut parent: Vec<usize> = (0..keys.len()).collect();
+    let union = |parent: &mut Vec<usize>, a: usize, b: usize| {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra != rb {
+            parent[ra.max(rb)] = ra.min(rb);
+        }
+    };
+    for idx in by_words.values() {
+        for w in idx.windows(2) {
+            union(&mut parent, w[0], w[1]);
+        }
+    }
+    for idx in buckets.values() {
+        if idx.len() < 2 || idx.len() > 5_000 {
+            continue;
+        }
+        let titles: Vec<String> = idx.iter().map(|&i| split(&keys[i].1).0).collect();
+        for x in 0..idx.len() {
+            for y in x + 1..idx.len() {
+                if titles_close(&titles[x], &titles[y]) {
+                    union(&mut parent, idx[x], idx[y]);
+                }
+            }
+        }
+    }
+    let mut merged: BTreeMap<usize, (bool, Vec<Item>)> = BTreeMap::new();
+    for (i, items) in by_key.into_values().enumerate() {
+        let root = find(&mut parent, i);
+        let entry = merged.entry(root).or_insert((false, Vec::new()));
+        if root != i {
+            entry.0 = true;
+        }
+        entry.1.extend(items);
+    }
+    merged
+        .into_iter()
+        .map(|(root, (fuzzy, items))| (keys[root].0, keys[root].1.clone(), fuzzy, items))
+        .collect()
+}
+
+/// Split a work whose files clearly differ in length (another cut, or another film with the
+/// same name). Files without a known length join the only group there is.
+fn split_by_duration(items: Vec<Item>, category: &str) -> Vec<Vec<Item>> {
+    if !matches!(category, "video" | "audio") {
+        return vec![items];
+    }
+    let (mut known, unknown): (Vec<Item>, Vec<Item>) = items
+        .into_iter()
+        .partition(|i| i.file.duration_ms.is_some());
+    if known.len() < 2 {
+        let mut all = known;
+        all.extend(unknown);
+        return vec![all];
+    }
+    known.sort_by_key(|i| i.file.duration_ms);
+    let tolerance = |ms: u64| -> u64 {
+        if category == "video" {
+            (ms / 20).max(180_000) // 5 %, at least 3 minutes
+        } else {
+            (ms / 33).max(60_000) // 3 %, at least a minute
+        }
+    };
+    let mut groups: Vec<Vec<Item>> = Vec::new();
+    for it in known {
+        let d = it.file.duration_ms.unwrap_or(0);
+        match groups.last_mut() {
+            Some(g) if d - g[0].file.duration_ms.unwrap_or(0) <= tolerance(d) => g.push(it),
+            _ => groups.push(vec![it]),
+        }
+    }
+    if groups.len() == 1 {
+        groups[0].extend(unknown);
+    } else if !unknown.is_empty() {
+        groups.push(unknown);
+    }
+    groups
+}
+
 fn label_of(category: &str, f: &SimilarFile, number: Option<&str>) -> String {
     let title = f.title.clone().unwrap_or_default();
     match category {
@@ -634,18 +883,15 @@ where
         // ---- 3. Group ------------------------------------------------------------------
         if !result.cancelled {
             *phase.lock().unwrap() = Phase::Grouping;
-            let mut by_key: BTreeMap<(&'static str, String), Vec<Item>> = BTreeMap::new();
-            for it in items {
-                by_key
-                    .entry((it.category, it.key.clone()))
-                    .or_default()
-                    .push(it);
-            }
-            for ((category, key), items) in by_key {
+            for (category, key, fuzzy, items) in merge_close_keys(items) {
                 if items.len() < 2 {
                     continue;
                 }
-                for work in split_by_detail(items) {
+                let works: Vec<Vec<Item>> = split_by_detail(items)
+                    .into_iter()
+                    .flat_map(|w| split_by_duration(w, category))
+                    .collect();
+                for work in works {
                     // Hard links of one file are a single copy.
                     let mut ids = HashSet::new();
                     let distinct = work
@@ -663,7 +909,18 @@ where
                         continue;
                     }
                     let refs: Vec<&Item> = work.iter().collect();
-                    let reason = reason_of(category, &refs);
+                    let mut reason = reason_of(category, &refs);
+                    let distinct_keys: HashSet<&str> =
+                        refs.iter().map(|i| i.key.as_str()).collect();
+                    let fuzzy = fuzzy && distinct_keys.len() > 1;
+                    if fuzzy {
+                        reason = reason.replacen("same title", "similar title", 1);
+                    }
+                    if matches!(category, "video" | "audio")
+                        && refs.iter().all(|i| i.file.duration_ms.is_some())
+                    {
+                        reason.push_str(", same length");
+                    }
                     let number = (category == "comics")
                         .then(|| work[0].key.rsplit_once('#').map(|(_, n)| n.to_string()))
                         .flatten();
@@ -688,6 +945,7 @@ where
                         total_bytes: total,
                         suggested_keep: keep,
                         files,
+                        fuzzy,
                     });
                 }
             }
@@ -769,6 +1027,7 @@ fn make_item(
             quality: (category == "video").then(|| video_quality(stem)).flatten(),
             from_tags: meta.source == MetaSource::Tags,
             file_id: file_identity(&f.path),
+            duration_ms: meta.duration_ms,
         },
         category,
         key,
@@ -805,6 +1064,26 @@ mod tests {
         assert_eq!(episode_of("sea"), None);
         assert_eq!(episode_of("1080p"), None);
         assert_eq!(episode_of("2x"), None);
+    }
+
+    #[test]
+    fn close_titles() {
+        assert!(titles_close("shawshank redemption", "shawshank redemtion"));
+        assert!(titles_close("dune messiah", "messiah dune"));
+        assert!(titles_close(
+            "girl with the dragon tattoo",
+            "girl with the dragon tatoo"
+        ));
+        assert!(!titles_close("saw ii", "saw iii"));
+        assert!(!titles_close("story volume xiii", "story volume xii"));
+        assert!(!titles_close("chapter xl", "chapter xli"));
+        assert!(is_roman("xiii") && is_roman("mcmlxxxiv"));
+        assert!(!is_roman("iiii") && !is_roman("vx") && !is_roman("dune"));
+        assert!(!titles_close("rocky 2", "rocky 3"));
+        assert!(!titles_close("dune", "june"));
+        assert!(!titles_close("the hobbit", "the habit and more"));
+        assert_eq!(edit_distance("kitten", "sitting", 5), 3);
+        assert_eq!(edit_distance("abc", "abcdefgh", 2), 3);
     }
 
     #[test]

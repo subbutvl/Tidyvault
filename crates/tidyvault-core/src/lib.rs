@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod cache;
+pub mod duration;
 pub mod fileid;
 pub mod filters;
 pub mod hash;

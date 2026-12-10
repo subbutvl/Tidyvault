@@ -109,6 +109,7 @@ export interface FileMeta {
   number: string | null;
   year: number | null;
   source: "tags" | "name";
+  durationMs?: number | null;
 }
 
 export interface PlannedMove {
@@ -178,6 +179,7 @@ export interface SimilarFile {
   quality: string | null;
   fromTags: boolean;
   fileId: string | null;
+  durationMs?: number | null;
 }
 
 export interface SimilarGroup {
@@ -189,6 +191,8 @@ export interface SimilarGroup {
   suggestedKeep: number;
   totalBytes: number;
   extraBytes: number;
+  /** Titles are close but not identical (a typo, or another word order). */
+  fuzzy?: boolean;
 }
 
 export interface SimilarResult {

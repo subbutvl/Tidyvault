@@ -60,9 +60,14 @@ Hard links of one file count as one copy. Each set has a suggested copy to keep 
 preferred format, then size). Removal uses `actions::recycle_similar`, which checks the kept copy
 still exists and is unchanged but, unlike exact duplicates, not that it has the same size.
 
-Later: perceptual hashes for comic pages and images; durations for audio and video; fuzzy title
-matching (edit distance) for typos; caching metadata in a `metadata` table so repeat searches skip
-reading files.
+Phase 6 added close titles and lengths. `similar::merge_close_keys` merges keys (same category,
+issue/episode and numbers) that have the same words in another order, or an edit distance of 1
+(6-12 letters) or 2 (longer); only keys sharing their first three letters are compared, so the
+cost stays low on large libraries. `duration.rs` reads lengths from container headers (Matroska
+Info, MP4 `mvhd`, AVI `avih`, lofty for audio); `split_by_duration` splits a set when lengths
+differ by more than 5 % / 3 min (video) or 3 % / 1 min (audio).
+
+Later: perceptual hashes for comic pages and images.
 
 ## Cache schema
 

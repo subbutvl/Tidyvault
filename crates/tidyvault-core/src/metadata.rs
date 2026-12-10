@@ -28,6 +28,9 @@ pub struct FileMeta {
     pub number: Option<String>,
     pub year: Option<u32>,
     pub source: MetaSource,
+    /// Play length of a movie or audio file, from its container.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 /// Everything that can be read from inside a file (all optional).
@@ -62,6 +65,9 @@ pub fn read_metadata(path: &Path, category: &str) -> FileMeta {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut meta = parse_name(&stem, category);
+    if matches!(category, "video" | "audio") {
+        meta.duration_ms = crate::duration::media_duration_ms(path);
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
