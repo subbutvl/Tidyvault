@@ -1,0 +1,126 @@
+mod platform;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::{Emitter, Manager, State};
+use tidyvault_core::actions::{recycle_duplicates, ActionOutcome, RemoveRequest};
+use tidyvault_core::cache::CacheStats;
+use tidyvault_core::filters::{ExtensionGroup, EXTENSION_GROUPS};
+use tidyvault_core::{run_scan, Cache, ScanOptions, ScanResult};
+
+struct AppState {
+    db_path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    scanning: Arc<AtomicBool>,
+}
+
+impl AppState {
+    fn open_cache(&self) -> Result<Cache, String> {
+        Cache::open(&self.db_path).map_err(|e| format!("Cannot open cache: {e}"))
+    }
+}
+
+/// Clears the "scanning" flag even if the scan panics.
+struct ScanGuard(Arc<AtomicBool>);
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+fn extension_groups() -> Vec<ExtensionGroup> {
+    EXTENSION_GROUPS.to_vec()
+}
+
+#[tauri::command]
+async fn start_scan(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    options: ScanOptions,
+) -> Result<ScanResult, String> {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err("A scan is already running".into());
+    }
+    let guard = ScanGuard(state.scanning.clone());
+    state.cancel.store(false, Ordering::SeqCst);
+    let cancel = state.cancel.clone();
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        run_scan(&options, &mut cache, &cancel, |p| {
+            let _ = app.emit("scan-progress", p);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Scan stopped unexpectedly: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppState>) {
+    state.cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn recycle_files(
+    state: State<'_, AppState>,
+    requests: Vec<RemoveRequest>,
+) -> Result<Vec<ActionOutcome>, String> {
+    let mut cache = state.open_cache().ok();
+    tauri::async_runtime::spawn_blocking(move || recycle_duplicates(&requests, cache.as_mut()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    platform::reveal_in_file_manager(Path::new(&path))
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    platform::open_with_default_app(Path::new(&path))
+}
+
+#[tauri::command]
+fn cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
+    state.open_cache()?.stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_cache(state: State<'_, AppState>) -> Result<(), String> {
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("Wait for the scan to finish first".into());
+    }
+    state.open_cache()?.clear().map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            app.manage(AppState {
+                db_path: dir.join("tidyvault-cache.sqlite"),
+                cancel: Arc::new(AtomicBool::new(false)),
+                scanning: Arc::new(AtomicBool::new(false)),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            extension_groups,
+            start_scan,
+            cancel_scan,
+            recycle_files,
+            reveal_in_explorer,
+            open_file,
+            cache_stats,
+            clear_cache
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Tidyvault");
+}

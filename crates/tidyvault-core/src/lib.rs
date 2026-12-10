@@ -1,0 +1,14 @@
+//! Tidyvault core: everything that does not need a window.
+//! The Tauri app (`src-tauri`) is a thin layer of commands on top of this crate.
+
+pub mod actions;
+pub mod cache;
+pub mod fileid;
+pub mod filters;
+pub mod hash;
+pub mod model;
+pub mod scan;
+
+pub use cache::Cache;
+pub use model::*;
+pub use scan::{run_scan, ScanError};
