@@ -1211,23 +1211,31 @@ fn folder_item(dir: &Path, chapters: &[&crate::walk::Found], metas: &[FileMeta])
     if stats.has_subfolders {
         return None;
     }
-    fn most_common(values: impl Iterator<Item = String>) -> Option<String> {
+    // A value most chapters share (at least two, and half of them): an album or author.
+    // Per-track titles all differ, so they never become the book's title.
+    let chapters_n = metas.len();
+    let most_common = |values: Vec<String>| -> Option<String> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for v in values {
             *counts.entry(v).or_default() += 1;
         }
-        counts.into_iter().max_by_key(|(_, n)| *n).map(|(v, _)| v)
-    }
+        counts
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .filter(|(_, n)| *n >= 2 && n * 2 >= chapters_n)
+            .map(|(v, _)| v)
+    };
     let tagged: Vec<&FileMeta> = metas
         .iter()
         .filter(|m| m.source == MetaSource::Tags)
         .collect();
     let name = dir.file_name()?.to_string_lossy().into_owned();
     let from_name = crate::metadata::parse_name(&name, "audio");
-    let title = most_common(tagged.iter().filter_map(|m| m.title.clone()))
+    let title = most_common(tagged.iter().filter_map(|m| m.title.clone()).collect())
         .or(from_name.title.clone())
         .unwrap_or_else(|| name.clone());
-    let author = most_common(tagged.iter().filter_map(|m| m.author.clone())).or(from_name.author);
+    let author =
+        most_common(tagged.iter().filter_map(|m| m.author.clone()).collect()).or(from_name.author);
     let year = tagged.iter().find_map(|m| m.year).or(from_name.year);
     let duration_ms = metas
         .iter()
@@ -1567,6 +1575,42 @@ mod tests {
         );
         assert_eq!(video_quality("Arrival 2016").as_deref(), None);
         assert!(resolution_rank(Some("2160p Remux")) > resolution_rank(Some("1080p")));
+    }
+
+    #[test]
+    fn folder_titles_come_from_shared_tags_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Frank Herbert - Dune");
+        std::fs::create_dir(&dir).unwrap();
+        let mut found = Vec::new();
+        for n in ["01.mp3", "02.mp3", "03.mp3"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+            found.push(crate::walk::Found {
+                path: dir.join(n),
+                size: 1,
+                modified: None,
+            });
+        }
+        let refs: Vec<&crate::walk::Found> = found.iter().collect();
+        let tag = |title: &str| FileMeta {
+            title: Some(title.into()),
+            author: Some("Frank Herbert".into()),
+            source: MetaSource::Tags,
+            ..Default::default()
+        };
+        // Every chapter has its own track title: the folder name gives the book's title.
+        let metas = vec![tag("Prologue"), tag("Arrakis"), tag("The Desert")];
+        let item = folder_item(&dir, &refs, &metas).unwrap();
+        assert_eq!(item.file.title.as_deref(), Some("Dune"));
+        assert_eq!(item.file.author.as_deref(), Some("Frank Herbert"));
+        // An album most chapters share wins.
+        let metas = vec![
+            tag("Dune (Unabridged)"),
+            tag("Dune (Unabridged)"),
+            tag("Bonus"),
+        ];
+        let item = folder_item(&dir, &refs, &metas).unwrap();
+        assert_eq!(item.file.title.as_deref(), Some("Dune (Unabridged)"));
     }
 
     #[test]
