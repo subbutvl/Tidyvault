@@ -387,5 +387,48 @@ pub fn undo_batch(cache: &mut Cache, batch_id: i64) -> Result<Vec<ActionOutcome>
         });
     }
     cache.mark_undone(&done).map_err(|e| e.to_string())?;
+    let moved_back: Vec<&HistoryItem> = items
+        .iter()
+        .filter(|i| i.kind == ActionKind::Move && done.contains(&i.id))
+        .collect();
+    if !moved_back.is_empty() {
+        // The batch id is the time the batch started, before any folder was made for it.
+        let dirs = moved_back
+            .iter()
+            .filter_map(|i| i.other_path.as_deref())
+            .filter_map(|p| Path::new(p).parent());
+        remove_dirs_made_since(dirs, batch_id);
+    }
     Ok(outcomes)
+}
+
+/// After moves are undone, remove the folders they left empty, walking up from each one,
+/// but only folders created at or after `since_ms` (that is, made by the moves themselves).
+/// A folder that existed before, or whose creation time the system can't tell, is kept.
+fn remove_dirs_made_since<'a>(dirs: impl Iterator<Item = &'a Path>, since_ms: i64) {
+    // File systems stamp folders with a coarse clock (one tick is about 16 ms on Windows),
+    // so a folder made right at the start can look a few milliseconds older than the batch.
+    let since = since_ms - 50;
+    let mut dirs: Vec<&Path> = dirs.collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for dir in dirs {
+        let mut d = dir;
+        loop {
+            let made_by_us = std::fs::metadata(d)
+                .and_then(|m| m.created())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .is_some_and(|t| t.as_millis() as i64 >= since);
+            // remove_dir only removes an empty folder, so no file is ever deleted here.
+            if !made_by_us || std::fs::remove_dir(d).is_err() {
+                break;
+            }
+            match d.parent() {
+                Some(p) => d = p,
+                None => break,
+            }
+        }
+    }
 }
