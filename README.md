@@ -56,6 +56,15 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
   - Rules can fall back when a value is missing: `{series|Standalone}`, `{series|{parent}}`
     (`{parent}` is the folder the file is in now). A half-filled fallback such as
     `{series|{author} collection}` is skipped when the author is unknown.
+  - Subtitles, `.nfo` files and covers move along with their file and take its new name:
+    `Arrival.2016.1080p.BluRay.en.srt` becomes `Arrival (2016).en.srt` next to the movie.
+    Folder-level files such as `poster.jpg` or `movie.nfo` go along when the movie, book or
+    audiobook is the only one in its folder. They show in the preview as "goes with its file",
+    and unticking a file unticks them too. This can be turned off.
+  - Undo also removes the folders that Organize created for the batch (only empty ones, and never
+    a folder that existed before).
+  - File details (titles, authors, tags) are remembered, so previewing the same folders again,
+    or searching them for similar files, only reads files that changed.
   - If a byte-identical copy is already where the rule puts a file, the file is left alone and
     listed as such, instead of adding `Title (2)`. Remove the extra copy in Find duplicates.
 - **Similar files:** finds copies that are probably the same work but not byte-identical:

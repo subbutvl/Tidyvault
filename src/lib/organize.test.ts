@@ -7,6 +7,7 @@ import {
   filterPlan,
   relativeTo,
   summarizePlan,
+  toggleMove,
   toOrganizeOptions,
   withDefaults,
 } from "./organize";
@@ -84,7 +85,7 @@ describe("organize options", () => {
 
 describe("plan helpers", () => {
   it("summarizes", () => {
-    expect(summarizePlan(plan)).toEqual({ move: 2, moveBytes: 20, inPlace: 1, noRule: 1, alreadyThere: 1, renamed: 1, fromTags: 1 });
+    expect(summarizePlan(plan)).toEqual({ move: 2, moveBytes: 20, inPlace: 1, noRule: 1, alreadyThere: 1, sidecars: 0, renamed: 1, fromTags: 1 });
   });
 
   it("filters", () => {
@@ -96,6 +97,28 @@ describe("plan helpers", () => {
   it("builds requests only for ticked moves", () => {
     const reqs = buildMoveRequests(plan.moves, new Set(["D:\\In\\a.epub", "D:\\Library\\c.epub"]));
     expect(reqs).toEqual([{ from: "D:\\In\\a.epub", to: "D:\\Library\\a.epub", size: 10, modified: 1 }]);
+  });
+
+  it("moves subtitles and covers only with their file", () => {
+    const moves = [
+      m("D:\\In\\Arrival.mkv", "move", { category: "video" }),
+      m("D:\\In\\Arrival.en.srt", "move", { category: "other", sidecarOf: "D:\\In\\Arrival.mkv" }),
+      m("D:\\In\\poster.jpg", "move", { category: "images", sidecarOf: "D:\\In\\Arrival.mkv" }),
+      m("D:\\In\\b.pdf", "move"),
+    ];
+    const all = new Set(moves.map((x) => x.from));
+    expect(buildMoveRequests(moves, all)).toHaveLength(4);
+    const off = toggleMove(moves, all, "D:\\In\\Arrival.mkv");
+    expect([...off]).toEqual(["D:\\In\\b.pdf"]);
+    const back = toggleMove(moves, off, "D:\\In\\Arrival.mkv");
+    expect(back.size).toBe(4);
+    // A subtitle can be left behind on its own…
+    const noSubs = toggleMove(moves, back, "D:\\In\\Arrival.en.srt");
+    expect(buildMoveRequests(moves, noSubs).map((r) => r.from)).not.toContain("D:\\In\\Arrival.en.srt");
+    // …but never moves without its file.
+    const onlySubs = new Set(["D:\\In\\Arrival.en.srt"]);
+    expect(buildMoveRequests(moves, onlySubs)).toEqual([]);
+    expect(summarizePlan({ ...plan, moves }).sidecars).toBe(2);
   });
 
   it("marks moved rows as in place at their new path", () => {

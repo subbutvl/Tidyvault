@@ -63,6 +63,7 @@ export interface OrganizeSettings {
   includeHidden: boolean;
   threads: number;
   removeEmpty: boolean;
+  moveSidecars: boolean;
 }
 
 const DEFAULT_ON = new Set(["ebooks", "comics", "audio", "video"]);
@@ -77,6 +78,7 @@ export const DEFAULT_ORGANIZE: OrganizeSettings = {
   includeHidden: false,
   threads: 2,
   removeEmpty: true,
+  moveSidecars: true,
 };
 
 /** Fill in categories missing from older saved settings. */
@@ -107,6 +109,7 @@ export function toOrganizeOptions(s: OrganizeSettings, groups: ExtensionGroup[])
     targetRoot: s.targetRoot || s.roots[0] || "",
     templates,
     threads: s.threads,
+    moveSidecars: s.moveSidecars,
   };
 }
 
@@ -125,17 +128,19 @@ export interface PlanSummary {
   inPlace: number;
   noRule: number;
   alreadyThere: number;
+  sidecars: number;
   renamed: number;
   fromTags: number;
 }
 
 export function summarizePlan(plan: OrganizePlan): PlanSummary {
-  const s: PlanSummary = { move: 0, moveBytes: 0, inPlace: 0, noRule: 0, alreadyThere: 0, renamed: 0, fromTags: 0 };
+  const s: PlanSummary = { move: 0, moveBytes: 0, inPlace: 0, noRule: 0, alreadyThere: 0, sidecars: 0, renamed: 0, fromTags: 0 };
   for (const m of plan.moves) {
     if (m.status === "move") {
       s.move++;
       s.moveBytes += m.size;
       if (m.renamed) s.renamed++;
+      if (m.sidecarOf) s.sidecars++;
       if (m.meta.source === "tags") s.fromTags++;
     } else if (m.status === "inPlace") s.inPlace++;
     else if (m.status === "alreadyThere") s.alreadyThere++;
@@ -155,10 +160,21 @@ export function filterPlan(moves: PlannedMove[], filter: PlanFilter, query: stri
   });
 }
 
-/** Requests for the ticked rows that are still planned to move. */
+/** Tick or untick a row. A file's subtitles and covers follow it. */
+export function toggleMove(moves: PlannedMove[], selected: Set<string>, path: string): Set<string> {
+  const next = new Set(selected);
+  const on = !next.has(path);
+  const apply = (p: string) => (on ? next.add(p) : next.delete(p));
+  apply(path);
+  for (const m of moves) if (m.sidecarOf === path && m.status === "move") apply(m.from);
+  return next;
+}
+
+/** Requests for the ticked rows that are still planned to move. A sidecar only moves with
+ * its file, so it is left out when its file is unticked. */
 export function buildMoveRequests(moves: PlannedMove[], selected: Set<string>): MoveRequest[] {
   return moves
-    .filter((m) => m.status === "move" && selected.has(m.from))
+    .filter((m) => m.status === "move" && selected.has(m.from) && (!m.sidecarOf || selected.has(m.sidecarOf)))
     .map((m) => ({ from: m.from, to: m.to, size: m.size, modified: m.modified }));
 }
 

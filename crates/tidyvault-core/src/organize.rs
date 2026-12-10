@@ -11,7 +11,7 @@ use crate::cache::Cache;
 use crate::fileid::{is_cross_device, rename_no_replace};
 use crate::filters::EXTENSION_GROUPS;
 use crate::history::{ActionKind, LogEntry};
-use crate::metadata::{read_metadata, FileMeta};
+use crate::metadata::{FileMeta, MetaReader};
 use crate::model::{Phase, Progress};
 use crate::walk::{path_key, to_ms, walk_files, WalkOptions};
 use rayon::prelude::*;
@@ -477,6 +477,20 @@ pub fn plan_organize<F>(
 where
     F: Fn(&Progress) + Sync,
 {
+    plan_organize_cached(opts, None, cancel, on_progress)
+}
+
+/// [`plan_organize`] that reuses file information stored by earlier runs in `cache` (and
+/// stores what it reads), so previewing the same folders again is fast.
+pub fn plan_organize_cached<F>(
+    opts: &OrganizeOptions,
+    cache: Option<&mut Cache>,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<OrganizePlan, OrganizeError>
+where
+    F: Fn(&Progress) + Sync,
+{
     let started = Instant::now();
     if opts.roots.is_empty() {
         return Err(OrganizeError::NoRoots);
@@ -571,6 +585,12 @@ where
         // ---- 2. Read file information (only for files a rule applies to) ----------------
         *phase.lock().unwrap() = Phase::Indexing;
         total_n.store(files.len() as u64, Ordering::Relaxed);
+        let wanted: Vec<(&Path, u64, Option<i64>, &str)> = files
+            .iter()
+            .map(|f| (f.path.as_path(), f.size, f.modified, category_of(&f.path)))
+            .filter(|w| templates.contains_key(w.3))
+            .collect();
+        let reader = MetaReader::new(cache.as_deref(), &wanted);
         let metas: Vec<Option<FileMeta>> = if plan.cancelled {
             Vec::new()
         } else {
@@ -584,7 +604,7 @@ where
                             let cat = category_of(&f.path);
                             templates
                                 .contains_key(cat)
-                                .then(|| read_metadata(&f.path, cat))
+                                .then(|| reader.read(&f.path, f.size, f.modified, cat))
                         };
                         let d = done_n.fetch_add(1, Ordering::Relaxed);
                         if d.is_multiple_of(64) {
@@ -597,6 +617,7 @@ where
                     .collect()
             })
         };
+        reader.finish(cache);
         if cancel.load(Ordering::Relaxed) {
             plan.cancelled = true;
         }

@@ -522,3 +522,67 @@ fn subtitles_and_covers_move_with_their_file() {
         );
     }
 }
+
+#[test]
+fn file_information_is_cached_between_previews() {
+    use tidyvault_core::organize::plan_organize_cached;
+    let (_tmp, src, dst) = setup();
+    let mut cache = Cache::open_in_memory().unwrap();
+    let first = plan_organize_cached(
+        &opts(&src, &dst),
+        Some(&mut cache),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let epub = src.join("batch1").join("stories.epub");
+    let m = std::fs::metadata(&epub).unwrap();
+    let mtime = m
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let key = epub.to_str().unwrap();
+    let hit = cache
+        .cached_metadata(&[(key, m.len(), mtime, "ebooks")])
+        .unwrap();
+    assert_eq!(hit[key].title.as_deref(), Some("Stories of Your Life"));
+    // A changed file, or another category, is not served from the cache.
+    assert!(cache
+        .cached_metadata(&[(key, m.len() + 1, mtime, "ebooks")])
+        .unwrap()
+        .is_empty());
+    assert!(cache
+        .cached_metadata(&[(key, m.len(), mtime, "comics")])
+        .unwrap()
+        .is_empty());
+    // The second preview gives the same plan.
+    let second = plan_organize_cached(
+        &opts(&src, &dst),
+        Some(&mut cache),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let paths = |p: &tidyvault_core::organize::OrganizePlan| {
+        p.moves
+            .iter()
+            .map(|m| (m.from.clone(), m.to.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&first), paths(&second));
+    // After moving, the cached information follows the file to its new path.
+    let book = second.moves.iter().find(|m| m.from == key).unwrap();
+    let req = MoveRequest {
+        from: book.from.clone(),
+        to: book.to.clone(),
+        size: book.size,
+        modified: book.modified,
+    };
+    assert!(apply_moves(&[req], &[], &mut cache, |_, _, _| {})[0].ok);
+    let moved = cache
+        .cached_metadata(&[(book.to.as_str(), m.len(), mtime, "ebooks")])
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+}

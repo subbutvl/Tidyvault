@@ -11,6 +11,7 @@ import {
   PLACEHOLDER_HELP,
   relativeTo,
   summarizePlan,
+  toggleMove,
   toOrganizeOptions,
   withDefaults,
   type OrganizeSettings,
@@ -160,12 +161,8 @@ export function OrganizeView({ groups, onBack, onOpenHistory }: {
   }
 
   function toggle(path: string) {
-    setSelected((sel) => {
-      const next = new Set(sel);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
+    if (!plan) return;
+    setSelected((sel) => toggleMove(plan.moves, sel, path));
   }
 
   function selectVisible(on: boolean) {
@@ -303,6 +300,10 @@ export function OrganizeView({ groups, onBack, onOpenHistory }: {
               Remove folders left empty (inside the folders above)
             </label>
             <label className="check">
+              <input type="checkbox" checked={s.moveSidecars} onChange={(e) => set({ moveSidecars: e.target.checked })} />
+              Move subtitles, .nfo files and covers along with each file
+            </label>
+            <label className="check">
               <input type="checkbox" checked={s.includeHidden} onChange={(e) => set({ includeHidden: e.target.checked })} />
               Include hidden and system files
             </label>
@@ -370,6 +371,7 @@ export function OrganizeView({ groups, onBack, onOpenHistory }: {
           <span className="hint">
             {" "}
             · {sum.inPlace.toLocaleString()} already in place · {sum.noRule.toLocaleString()} without a rule
+            {sum.sidecars > 0 && ` · ${sum.sidecars.toLocaleString()} of them subtitles, .nfo files or covers`}
             {sum.alreadyThere > 0 &&
               ` · ${sum.alreadyThere.toLocaleString()} left alone because an identical copy is already there`}
             {sum.renamed > 0 && ` · ${sum.renamed.toLocaleString()} numbered because the name was taken`} ·{" "}
@@ -431,7 +433,10 @@ export function OrganizeView({ groups, onBack, onOpenHistory }: {
               {shown.map((m) => {
                 const now = splitPath(m.from);
                 return (
-                  <tr key={m.from} className={m.status !== "move" ? "still" : selected.has(m.from) ? "" : "unticked"}>
+                  <tr
+                    key={m.from}
+                    className={`${m.status !== "move" ? "still" : selected.has(m.from) ? "" : "unticked"}${m.sidecarOf ? " sidecar" : ""}`}
+                  >
                     <td>
                       {m.status === "move" && (
                         <input type="checkbox" checked={selected.has(m.from)} onChange={() => toggle(m.from)} />
@@ -446,6 +451,11 @@ export function OrganizeView({ groups, onBack, onOpenHistory }: {
                         <>
                           {relativeTo(m.to, planTarget)}
                           {m.renamed && <span className="tag lib">name taken</span>}
+                          {m.sidecarOf && (
+                            <span className="tag link" title={m.sidecarOf}>
+                              goes with its file
+                            </span>
+                          )}
                           {m.meta.source === "tags" && <span className="tag keep">from file info</span>}
                         </>
                       ) : m.status === "alreadyThere" ? (

@@ -95,6 +95,68 @@ pub fn read_metadata(path: &Path, category: &str) -> FileMeta {
     meta
 }
 
+/// Reads metadata for many files, reusing what an earlier run stored in the cache for files
+/// that haven't changed. Safe to use from several threads; [`MetaReader::finish`] stores the
+/// newly read results.
+pub struct MetaReader {
+    known: std::collections::HashMap<String, FileMeta>,
+    fresh: std::sync::Mutex<Vec<crate::cache::MetaRow>>,
+}
+
+impl MetaReader {
+    /// `files`: (path, size, modified, category) of every file that will be read.
+    pub fn new(
+        cache: Option<&crate::cache::Cache>,
+        files: &[(&Path, u64, Option<i64>, &str)],
+    ) -> Self {
+        let keys: Vec<(&str, u64, i64, &str)> = files
+            .iter()
+            .filter_map(|(p, size, m, c)| Some((p.to_str()?, *size, (*m)?, *c)))
+            .collect();
+        let known = cache
+            .and_then(|c| c.cached_metadata(&keys).ok())
+            .unwrap_or_default();
+        Self {
+            known,
+            fresh: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn read(&self, path: &Path, size: u64, modified: Option<i64>, category: &str) -> FileMeta {
+        let key = path.to_string_lossy();
+        if let Some(m) = self.known.get(key.as_ref()) {
+            return m.clone();
+        }
+        let meta = read_metadata(path, category);
+        if let Some(mtime) = modified {
+            if let Ok(mut f) = self.fresh.lock() {
+                f.push((
+                    key.into_owned(),
+                    size,
+                    mtime,
+                    category.to_string(),
+                    meta.clone(),
+                ));
+            }
+        }
+        meta
+    }
+
+    /// How many files came from the cache.
+    pub fn reused(&self) -> usize {
+        self.known.len()
+    }
+
+    /// Store what was read, so the next run can skip those files.
+    pub fn finish(self, cache: Option<&mut crate::cache::Cache>) {
+        if let (Some(c), Ok(rows)) = (cache, self.fresh.into_inner()) {
+            if !rows.is_empty() {
+                let _ = c.store_metadata(&rows);
+            }
+        }
+    }
+}
+
 // ---- Cleaning helpers ---------------------------------------------------------------------
 
 /// Trim, collapse whitespace, and drop values that carry no information.

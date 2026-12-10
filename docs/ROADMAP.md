@@ -32,8 +32,16 @@ and logs each one in the `actions` table as kind `move`, so `undo_batch` can mov
   is reported as in place, so organizing twice changes nothing.
 - Rule fallbacks (`{series|{parent}|Misc}`) and `{parent}`; files with a byte-identical copy
   already at the target are listed as *already there* and left alone.
-- Later: move sidecar files (`.srt`, `.nfo`, covers) with the main file; MKV/MP4 container titles;
-  cache metadata in a `metadata` table; remove folders emptied by an undo.
+- Sidecars (phase 5): `organize::find_sidecars` attaches `.srt/.ass/.vtt/.nfo/.jpg/.opf…` files
+  that start with a moving file's name (longest name wins) to it, plus folder-level names
+  (`poster.jpg`, `movie.nfo`, `cover.jpg`) when the file is alone in its folder. They move with
+  it and take its new name. A sidecar that has its own rule is left to that rule.
+- Undo of moves removes the empty folders the batch created (creation time at or after the batch
+  start), never older folders.
+- Metadata is cached in the `metadata` table (schema v4), keyed by path + size + mtime +
+  category, and versioned by `cache::META_VERSION` (bump it when a reader changes). Organize and
+  Similar files both use it through `metadata::MetaReader`.
+- Later: MKV/MP4 container titles.
 
 ## Phase 4 — similar files (done)
 

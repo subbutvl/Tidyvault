@@ -696,3 +696,6 @@ table.plan td:last-child {
 .similar .group th:nth-child(6) {
   width: 104px;
 }
+.organize-preview tr.sidecar td:nth-child(2) {
+  padding-left: 24px;
+}
