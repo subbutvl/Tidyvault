@@ -4,7 +4,7 @@ export const SIMILAR_KINDS: { id: string; label: string; hint: string }[] = [
   { id: "ebooks", label: "Ebooks", hint: "same title and author in another format (PDF, EPUB, MOBI…)" },
   { id: "comics", label: "Comics", hint: "same series and issue (CBR, CBZ…), or the same cover" },
   { id: "video", label: "Movies & TV", hint: "same title and year, or the same episode, in another quality" },
-  { id: "audio", label: "Audiobooks", hint: "single-file audiobooks (M4B…) with the same title" },
+  { id: "audio", label: "Audiobooks", hint: "the same title as one M4B or a folder of chapters (MP3…)" },
   { id: "images", label: "Images", hint: "the same picture at another size or quality (JPG, PNG, WEBP…)" },
 ];
 
@@ -72,7 +72,15 @@ export function buildSimilarRequests(
     for (const f of g.files) {
       if (keptAnywhere.has(f.path) || !ticked.has(f.path) || seen.has(f.path)) continue;
       seen.add(f.path);
-      out.push({ path: f.path, keepPath, size: f.size, modified: f.modified, keepModified: kept.modified, keepSize: kept.size });
+      out.push({
+        path: f.path,
+        keepPath,
+        size: f.size,
+        modified: f.modified,
+        keepModified: kept.modified,
+        keepSize: kept.size,
+        ...(f.folder ? { folder: true } : {}),
+      });
     }
   }
   return out;

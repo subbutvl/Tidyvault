@@ -98,7 +98,18 @@ Phase 10: CB7 (`sevenz-rust2`, pure Rust; LZMA/LZMA2, BZip2, PPMd, Deflate) and 
 `archive.rs`, also sniffed by content (`7z\xBC\xAF\x27\x1C`, `ustar` at offset 257).
 `COMIC_META_VERSION` and `COVER_VERSION` are now 4.
 
-Later ideas: comic pages beyond the cover, HEIC (needs libheif or Windows' HEIF extension).
+Phase 11: audiobook folders. A folder with two or more audio files, no M4B/AAX and no
+subfolders is one `SimilarFile` with `folder: true` (`similar::folder_item`): title/author are
+the most common tag values of its chapters (read through `MetaReader`, so cached), else
+`parse_name` of the folder name; `duration_ms` is the sum; size and modified are
+`walk::folder_stats` (every file directly in the folder, latest mtime). It joins the normal
+audio title matching, so folders and M4Bs group together. `RemoveRequest.folder` makes
+`check_removable_similar` compare `folder_stats` again (and refuse subfolders, or a kept copy
+inside it); the kept copy can be a file or a folder. Undo restores the folder from the Recycle
+Bin by name like a file.
+
+Later ideas: comic pages beyond the cover, HEIC (needs libheif or Windows' HEIF extension),
+audiobooks split into CD1/CD2 subfolders.
 
 ## Cache schema
 

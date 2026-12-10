@@ -80,6 +80,23 @@ describe("similar files", () => {
     expect(reqs).toEqual([]);
   });
 
+  it("marks folders of audiobook chapters in removal requests", () => {
+    const book: SimilarGroup = {
+      id: 3,
+      category: "audio",
+      label: "Dune · Frank Herbert",
+      reason: "same title and author",
+      files: [f("D:\\A\\Dune.m4b", 300), f("E:\\Old\\Dune", 400, { folder: true, fileCount: 12, format: "MP3" })],
+      suggestedKeep: 0,
+      totalBytes: 700,
+      extraBytes: 400,
+    };
+    const [req] = buildSimilarRequests([book], new Map(), new Set(["E:\\Old\\Dune"]));
+    expect(req).toMatchObject({ path: "E:\\Old\\Dune", keepPath: "D:\\A\\Dune.m4b", folder: true, keepSize: 300 });
+    const [plain] = buildSimilarRequests(groups, new Map(), new Set(["E:\\Arrival.avi"]));
+    expect(plain.folder).toBeUndefined();
+  });
+
   it("drops removed files and groups left alone", () => {
     const next = withoutSimilarPaths(groups, new Set(["E:\\Arrival.avi", "D:\\B\\Dune Messiah.pdf"]));
     expect(next).toHaveLength(1);

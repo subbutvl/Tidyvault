@@ -68,6 +68,8 @@ export interface RemoveRequest {
   modified: number | null;
   keepModified: number | null;
   keepSize?: number | null;
+  /** `path` is a folder (a multi-file audiobook) removed as a whole. */
+  folder?: boolean;
 }
 
 export interface ActionOutcome {
@@ -188,6 +190,9 @@ export interface SimilarFile {
   durationMs?: number | null;
   width?: number | null;
   height?: number | null;
+  /** `path` is a folder of audiobook chapters, taken as one copy. */
+  folder?: boolean;
+  fileCount?: number | null;
 }
 
 export interface SimilarGroup {

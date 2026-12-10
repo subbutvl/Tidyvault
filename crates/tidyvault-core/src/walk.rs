@@ -31,6 +31,41 @@ pub fn path_key(p: &Path) -> String {
     }
 }
 
+/// What a folder holds directly: used to treat a folder of audiobook chapters as one copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderStats {
+    /// Bytes of every file directly in the folder (covers and notes included).
+    pub size: u64,
+    /// Latest modified time of those files.
+    pub modified: Option<i64>,
+    pub files: Vec<std::path::PathBuf>,
+    /// It holds folders too; such a folder is never removed as a whole.
+    pub has_subfolders: bool,
+}
+
+/// Read what `dir` holds directly. `None` if it can't be read or isn't a folder.
+pub fn folder_stats(dir: &Path) -> Option<FolderStats> {
+    let mut out = FolderStats {
+        size: 0,
+        modified: None,
+        files: Vec::new(),
+        has_subfolders: false,
+    };
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let meta = entry.metadata().ok()?;
+        if meta.is_dir() {
+            out.has_subfolders = true;
+        } else {
+            out.size += meta.len();
+            out.modified = out.modified.max(to_ms(meta.modified()));
+            out.files.push(entry.path());
+        }
+    }
+    out.files.sort();
+    Some(out)
+}
+
 pub fn to_ms(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
     let t = t.ok()?;
     Some(match t.duration_since(UNIX_EPOCH) {
