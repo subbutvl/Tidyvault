@@ -121,7 +121,7 @@ tags before the most-common vote. Removal and the kept-copy check use the same `
 Phase 13: comic pages beyond the cover. `visual::fingerprint_comic_pages` samples the comic at
 a third and two thirds of the way in (`PAGE_POINTS`), and also fingerprints the pages up to
 `PAGE_SLACK` = 2 either side, never the cover. Comics under `MIN_PAGES` = 8 are skipped.
-`archive::read_entries` reads them all in one pass, which matters for solid 7z and RAR.
+`archive::for_entries` reads them in one pass (matters for solid 7z and RAR), hashing each page as it is read.
 `PagePrints::matches` requires both sample pages of one comic to look like (≤ 4 bits) a page
 around the same point of the other. `similar::group_by_pages` checks both directions and
 seeds each set from one comic, so sets don't chain. It only runs on comics that no title or

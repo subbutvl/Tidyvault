@@ -167,13 +167,19 @@ pub fn find_entry(names: &[String], wanted: &str) -> Option<String> {
 }
 
 /// Read several entries in one pass over the archive (RAR, 7z and tar are read in order, so
-/// one pass is much cheaper than one `read_entry` each). Entries over `max` bytes, or not
-/// found, are left out.
-pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec<u8>)> {
+/// one pass is much cheaper than one `read_entry` each), handing each to `each` as it is read
+/// so only one is held at a time. Entries over `max` bytes, or not found, are left out.
+/// Returns how many were handed over.
+pub fn for_entries(
+    path: &Path,
+    names: &[String],
+    max: u64,
+    mut each: impl FnMut(String, Vec<u8>),
+) -> usize {
     let wanted: std::collections::HashSet<&str> = names.iter().map(|n| n.as_str()).collect();
-    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut found = 0usize;
     let Some(kind) = kind_of(path) else {
-        return out;
+        return 0;
     };
     match kind {
         Kind::Zip => {
@@ -181,7 +187,7 @@ pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec
                 .ok()
                 .and_then(|f| zip::ZipArchive::new(f).ok())
             else {
-                return out;
+                return found;
             };
             for name in names {
                 let Ok(entry) = zip.by_name(name) else {
@@ -192,15 +198,16 @@ pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec
                 }
                 let mut bytes = Vec::with_capacity(entry.size() as usize);
                 if entry.take(max).read_to_end(&mut bytes).is_ok() {
-                    out.push((name.clone(), bytes));
+                    found += 1;
+                    each(name.clone(), bytes);
                 }
             }
         }
         Kind::Rar => {
             let Ok(mut archive) = unrar::Archive::new(path).open_for_processing() else {
-                return out;
+                return found;
             };
-            while out.len() < wanted.len() {
+            while found < wanted.len() {
                 let Ok(Some(header)) = archive.read_header() else {
                     break;
                 };
@@ -211,7 +218,8 @@ pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec
                     && wanted.contains(name.as_str())
                 {
                     header.read().map(|(bytes, next)| {
-                        out.push((name, bytes));
+                        found += 1;
+                        each(name, bytes);
                         next
                     })
                 } else {
@@ -227,16 +235,17 @@ pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec
             let Ok(mut reader) =
                 sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
             else {
-                return out;
+                return found;
             };
             let _ = reader.for_each_entries_with_decision(|entry, data| {
                 let name = entry.name().replace('\\', "/");
                 if !entry.is_directory() && entry.size() <= max && wanted.contains(name.as_str()) {
                     let mut bytes = Vec::with_capacity(entry.size() as usize);
                     data.take(max).read_to_end(&mut bytes)?;
-                    out.push((name, bytes));
+                    found += 1;
+                    each(name, bytes);
                 }
-                Ok(if out.len() == wanted.len() {
+                Ok(if found == wanted.len() {
                     sevenz_rust2::EntryDecision::Stop
                 } else {
                     sevenz_rust2::EntryDecision::Continue
@@ -246,10 +255,10 @@ pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec
         Kind::Tar => {
             let mut archive = tar::Archive::new(match File::open(path) {
                 Ok(f) => f,
-                Err(_) => return out,
+                Err(_) => return found,
             });
             let Ok(entries) = archive.entries() else {
-                return out;
+                return found;
             };
             for entry in entries {
                 let Ok(mut entry) = entry else { break };
@@ -262,14 +271,15 @@ pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec
                 {
                     let mut bytes = Vec::with_capacity(entry.size() as usize);
                     if (&mut entry).take(max).read_to_end(&mut bytes).is_ok() {
-                        out.push((here, bytes));
+                        found += 1;
+                        each(here, bytes);
                     }
-                    if out.len() == wanted.len() {
+                    if found == wanted.len() {
                         break;
                     }
                 }
             }
         }
     }
-    out
+    found
 }

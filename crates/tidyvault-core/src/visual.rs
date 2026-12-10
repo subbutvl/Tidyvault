@@ -203,14 +203,13 @@ pub fn fingerprint_comic_pages(path: &Path) -> Option<PagePrints> {
         .flat_map(|r| r.clone().map(|i| names[i].clone()))
         .collect();
     wanted.dedup();
-    let hashes: HashMap<String, u64> =
-        crate::archive::read_entries(path, &wanted, MAX_PICTURE_BYTES)
-            .into_iter()
-            .filter_map(|(name, bytes)| {
-                let h = fingerprint_bytes(&bytes, &ext_of(&name))?.hash;
-                Some((name, h))
-            })
-            .collect();
+    // Each page is hashed as it is read and then dropped: one page is in memory at a time.
+    let mut hashes: HashMap<String, u64> = HashMap::new();
+    crate::archive::for_entries(path, &wanted, MAX_PICTURE_BYTES, |name, bytes| {
+        if let Some(p) = fingerprint_bytes(&bytes, &ext_of(&name)) {
+            hashes.insert(name, p.hash);
+        }
+    });
     let mut out = PagePrints {
         pages: n as u32,
         ..Default::default()
