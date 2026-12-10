@@ -13,6 +13,7 @@ pub mod model;
 pub mod organize;
 pub mod scan;
 pub mod similar;
+pub mod visual;
 pub mod walk;
 
 pub use cache::Cache;

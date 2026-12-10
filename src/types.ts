@@ -166,6 +166,10 @@ export interface SimilarOptions {
   categories: string[];
   includeHidden: boolean;
   threads: number;
+  /** Also compare the covers of comics (CBZ) that no title matched. */
+  compareCovers: boolean;
+  /** How many of 64 fingerprint bits two pictures may differ in. */
+  pictureDistance: number;
 }
 
 export interface SimilarFile {
@@ -180,6 +184,8 @@ export interface SimilarFile {
   fromTags: boolean;
   fileId: string | null;
   durationMs?: number | null;
+  width?: number | null;
+  height?: number | null;
 }
 
 export interface SimilarGroup {
@@ -193,6 +199,8 @@ export interface SimilarGroup {
   extraBytes: number;
   /** Titles are close but not identical (a typo, or another word order). */
   fuzzy?: boolean;
+  /** Matched by how the pictures or comic covers look, not by title. */
+  visual?: boolean;
 }
 
 export interface SimilarResult {

@@ -2,9 +2,16 @@ import type { RemoveRequest, SimilarGroup, SimilarOptions } from "../types";
 
 export const SIMILAR_KINDS: { id: string; label: string; hint: string }[] = [
   { id: "ebooks", label: "Ebooks", hint: "same title and author in another format (PDF, EPUB, MOBI…)" },
-  { id: "comics", label: "Comics", hint: "same series and issue (CBR, CBZ…)" },
+  { id: "comics", label: "Comics", hint: "same series and issue (CBR, CBZ…), or the same cover" },
   { id: "video", label: "Movies & TV", hint: "same title and year, or the same episode, in another quality" },
   { id: "audio", label: "Audiobooks", hint: "single-file audiobooks (M4B…) with the same title" },
+  { id: "images", label: "Images", hint: "the same picture at another size or quality (JPG, PNG, WEBP…)" },
+];
+
+export const PICTURE_MATCH: { value: number; label: string }[] = [
+  { value: 3, label: "Close: only resized or re-saved copies" },
+  { value: 6, label: "Normal" },
+  { value: 10, label: "Loose: also lightly edited copies (more to check)" },
 ];
 
 export interface SimilarSettings {
@@ -13,6 +20,8 @@ export interface SimilarSettings {
   kinds: string[];
   includeHidden: boolean;
   threads: number;
+  compareCovers: boolean;
+  pictureDistance: number;
 }
 
 export const DEFAULT_SIMILAR: SimilarSettings = {
@@ -21,6 +30,8 @@ export const DEFAULT_SIMILAR: SimilarSettings = {
   kinds: SIMILAR_KINDS.map((k) => k.id),
   includeHidden: false,
   threads: 2,
+  compareCovers: true,
+  pictureDistance: 6,
 };
 
 export function toSimilarOptions(s: SimilarSettings): SimilarOptions {
@@ -30,6 +41,8 @@ export function toSimilarOptions(s: SimilarSettings): SimilarOptions {
     categories: s.kinds,
     includeHidden: s.includeHidden,
     threads: s.threads,
+    compareCovers: s.compareCovers,
+    pictureDistance: s.pictureDistance,
   };
 }
 
@@ -48,11 +61,13 @@ export function buildSimilarRequests(
 ): RemoveRequest[] {
   const out: RemoveRequest[] = [];
   const seen = new Set<string>();
+  // A file kept in one set is never removed through another.
+  const keptAnywhere = new Set(groups.map((g) => keptPath(g, keep)));
   for (const g of groups) {
     const keepPath = keptPath(g, keep);
     const kept = g.files.find((f) => f.path === keepPath)!;
     for (const f of g.files) {
-      if (f.path === keepPath || !ticked.has(f.path) || seen.has(f.path)) continue;
+      if (keptAnywhere.has(f.path) || !ticked.has(f.path) || seen.has(f.path)) continue;
       seen.add(f.path);
       out.push({ path: f.path, keepPath, size: f.size, modified: f.modified, keepModified: kept.modified, keepSize: kept.size });
     }

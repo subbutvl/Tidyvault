@@ -64,6 +64,22 @@ describe("similar files", () => {
     expect(swapped.map((r) => r.path)).toEqual(["E:\\Arrival.avi", "D:\\B\\Dune Messiah.epub"]);
   });
 
+  it("never removes a file kept in another set", () => {
+    const cover: SimilarGroup = {
+      id: 2,
+      category: "comics",
+      label: "Saga",
+      reason: "same cover",
+      files: [f("D:\\B\\Dune Messiah.epub", 100), f("D:\\C\\scan.cbz", 50)],
+      suggestedKeep: 1,
+      totalBytes: 150,
+      extraBytes: 100,
+      visual: true,
+    };
+    const reqs = buildSimilarRequests([groups[1], cover], new Map(), new Set(["D:\\B\\Dune Messiah.epub"]));
+    expect(reqs).toEqual([]);
+  });
+
   it("drops removed files and groups left alone", () => {
     const next = withoutSimilarPaths(groups, new Set(["E:\\Arrival.avi", "D:\\B\\Dune Messiah.pdf"]));
     expect(next).toHaveLength(1);

@@ -5,11 +5,15 @@
 //! (embedded information first, then the file name), normalized, and compared. Authors and
 //! years split a title into separate works when they clearly disagree. Results are only
 //! suggestions; nothing is selected or removed automatically.
+//!
+//! Images, and comic covers that no title matched, are compared by how they look instead
+//! (see [`crate::visual`]).
 
 use crate::fileid::file_identity;
 use crate::metadata::{FileMeta, MetaReader, MetaSource};
 use crate::model::{Phase, Progress};
 use crate::organize::category_of;
+use crate::visual::{self, BkTree, Fingerprint};
 use crate::walk::{path_key, walk_files, WalkOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -20,7 +24,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Kinds of files that can be matched.
-pub const SIMILAR_CATEGORIES: &[&str] = &["ebooks", "comics", "video", "audio"];
+pub const SIMILAR_CATEGORIES: &[&str] = &["ebooks", "comics", "video", "audio", "images"];
+
+/// Largest allowed `picture_distance`: beyond this, unrelated pictures start to match.
+pub const MAX_PICTURE_DISTANCE: u32 = 12;
+/// Covers of one series share a layout, so covers must match more closely than images.
+const MAX_COVER_DISTANCE: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -32,6 +41,10 @@ pub struct SimilarOptions {
     pub include_hidden: bool,
     /// Threads used to read file information.
     pub threads: usize,
+    /// Also compare the covers of comics (CBZ) that no title matched.
+    pub compare_covers: bool,
+    /// How many of the 64 bits of two pictures' fingerprints may differ for them to match.
+    pub picture_distance: u32,
 }
 
 impl Default for SimilarOptions {
@@ -42,6 +55,8 @@ impl Default for SimilarOptions {
             categories: Vec::new(),
             include_hidden: false,
             threads: 2,
+            compare_covers: true,
+            picture_distance: 6,
         }
     }
 }
@@ -65,6 +80,11 @@ pub struct SimilarFile {
     /// Play length of a movie or audiobook, when its container says.
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// Picture size in pixels (images; the cover for comics matched by look).
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +105,9 @@ pub struct SimilarGroup {
     /// The titles are close but not the same (a typo, or words in another order).
     #[serde(default)]
     pub fuzzy: bool,
+    /// Matched by how the pictures (or comic covers) look, not by title.
+    #[serde(default)]
+    pub visual: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -692,6 +715,17 @@ fn reason_of(category: &str, files: &[&Item]) -> String {
 /// Index of the copy that looks best to keep: best quality for video, preferred format for
 /// books, comics and audio; then the largest.
 fn suggest_keep(category: &str, files: &[SimilarFile]) -> usize {
+    if category == "images" {
+        return (0..files.len())
+            .max_by_key(|&i| {
+                let f = &files[i];
+                (
+                    f.width.unwrap_or(0) as u64 * f.height.unwrap_or(0) as u64,
+                    f.size,
+                )
+            })
+            .unwrap_or(0);
+    }
     (0..files.len())
         .max_by_key(|&i| {
             let f = &files[i];
@@ -722,7 +756,7 @@ where
 /// [`find_similar`] that reuses (and stores) file information in `cache`.
 pub fn find_similar_cached<F>(
     opts: &SimilarOptions,
-    cache: Option<&mut crate::cache::Cache>,
+    mut cache: Option<&mut crate::cache::Cache>,
     cancel: &AtomicBool,
     on_progress: F,
 ) -> Result<SimilarResult, SimilarError>
@@ -840,15 +874,36 @@ where
                     return None;
                 }
             }
+            if c == "images" && !visual::is_picture_name(&p.to_string_lossy()) {
+                return None;
+            }
             Some(c)
         };
+        let covers = opts.compare_covers && cats.contains(&"comics");
+        let picture_files: Vec<&crate::walk::Found> = files
+            .iter()
+            .filter(|f| match wanted(&f.path) {
+                Some("images") => true,
+                Some("comics") => {
+                    covers
+                        && f.path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+                }
+                _ => false,
+            })
+            .collect();
+        let by_title = |p: &Path| wanted(p).filter(|c| *c != "images");
 
         // ---- 2. Read titles ------------------------------------------------------------
         *phase.lock().unwrap() = Phase::Indexing;
-        total_n.store(files.len() as u64, Ordering::Relaxed);
+        total_n.store(
+            (files.len() + picture_files.len()) as u64,
+            Ordering::Relaxed,
+        );
         let wanted_files: Vec<(&Path, u64, Option<i64>, &str)> = files
             .iter()
-            .filter_map(|f| Some((f.path.as_path(), f.size, f.modified, wanted(&f.path)?)))
+            .filter_map(|f| Some((f.path.as_path(), f.size, f.modified, by_title(&f.path)?)))
             .collect();
         let reader = MetaReader::new(cache.as_deref(), &wanted_files);
         let items: Vec<Item> = if result.cancelled {
@@ -867,7 +922,7 @@ where
                                 *c = Some(f.path.display().to_string());
                             }
                         }
-                        let category = wanted(&f.path)?;
+                        let category = by_title(&f.path)?;
                         let meta: FileMeta = reader.read(&f.path, f.size, f.modified, category);
                         let stem = f.path.file_stem()?.to_string_lossy().into_owned();
                         make_item(f, category, &stem, meta)
@@ -875,7 +930,61 @@ where
                     .collect()
             })
         };
-        reader.finish(cache);
+        reader.finish(cache.as_deref_mut());
+
+        // ---- 2b. Fingerprint pictures and comic covers ---------------------------------
+        let prints: Vec<(&crate::walk::Found, Fingerprint)> =
+            if result.cancelled || cancel.load(Ordering::Relaxed) {
+                Vec::new()
+            } else {
+                let keys: Vec<(&str, u64, i64)> = picture_files
+                    .iter()
+                    .filter_map(|f| Some((f.path.to_str()?, f.size, f.modified?)))
+                    .collect();
+                let known = cache
+                    .as_deref()
+                    .and_then(|c| c.cached_fingerprints(&keys).ok())
+                    .unwrap_or_default();
+                let fresh: Mutex<Vec<crate::cache::PrintRow>> = Mutex::new(Vec::new());
+                let out = pool.install(|| {
+                    picture_files
+                        .par_iter()
+                        .filter_map(|f| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let d = done_n.fetch_add(1, Ordering::Relaxed);
+                            if d.is_multiple_of(16) {
+                                if let Ok(mut c) = current.try_lock() {
+                                    *c = Some(f.path.display().to_string());
+                                }
+                            }
+                            let key = f.path.to_string_lossy();
+                            let print = match known.get(key.as_ref()) {
+                                Some(p) => *p,
+                                None => {
+                                    let p = if category_of(&f.path) == "comics" {
+                                        visual::fingerprint_cbz_cover(&f.path)
+                                    } else {
+                                        visual::fingerprint_file(&f.path)
+                                    };
+                                    if let (Some(m), Ok(mut rows)) = (f.modified, fresh.lock()) {
+                                        rows.push((key.into_owned(), f.size, m, p));
+                                    }
+                                    p
+                                }
+                            };
+                            Some((*f, print?))
+                        })
+                        .collect()
+                });
+                if let (Some(c), Ok(rows)) = (cache.as_mut(), fresh.into_inner()) {
+                    if !rows.is_empty() {
+                        let _ = c.store_fingerprints(&rows);
+                    }
+                }
+                out
+            };
         if cancel.load(Ordering::Relaxed) {
             result.cancelled = true;
         }
@@ -883,6 +992,12 @@ where
         // ---- 3. Group ------------------------------------------------------------------
         if !result.cancelled {
             *phase.lock().unwrap() = Phase::Grouping;
+            // Comics as read by title, for labelling covers matched by look.
+            let comic_files: HashMap<String, SimilarFile> = items
+                .iter()
+                .filter(|i| i.category == "comics")
+                .map(|i| (i.file.path.clone(), i.file.clone()))
+                .collect();
             for (category, key, fuzzy, items) in merge_close_keys(items) {
                 if items.len() < 2 {
                     continue;
@@ -892,20 +1007,7 @@ where
                     .flat_map(|w| split_by_duration(w, category))
                     .collect();
                 for work in works {
-                    // Hard links of one file are a single copy.
-                    let mut ids = HashSet::new();
-                    let distinct = work
-                        .iter()
-                        .filter(|i| {
-                            ids.insert(
-                                i.file
-                                    .file_id
-                                    .clone()
-                                    .unwrap_or_else(|| path_key(Path::new(&i.file.path))),
-                            )
-                        })
-                        .count();
-                    if distinct < 2 {
+                    if distinct_copies(work.iter().map(|i| &i.file)) < 2 {
                         continue;
                     }
                     let refs: Vec<&Item> = work.iter().collect();
@@ -946,9 +1048,52 @@ where
                         suggested_keep: keep,
                         files,
                         fuzzy,
+                        visual: false,
                     });
                 }
             }
+
+            // Pictures, and comic covers whose titles matched nothing.
+            let in_title_groups: HashSet<String> = result
+                .groups
+                .iter()
+                .flat_map(|g| g.files.iter().map(|f| f.path.clone()))
+                .collect();
+            let max = opts.picture_distance.min(MAX_PICTURE_DISTANCE);
+            let (mut images, mut comics) = (Vec::new(), Vec::new());
+            for (f, print) in prints {
+                let path = f.path.to_string_lossy().into_owned();
+                if category_of(&f.path) == "comics" {
+                    if in_title_groups.contains(&path) {
+                        continue;
+                    }
+                    let mut file = comic_files
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or_else(|| plain_file(f));
+                    file.width = Some(print.width);
+                    file.height = Some(print.height);
+                    comics.push((file, print));
+                } else {
+                    let mut file = plain_file(f);
+                    file.width = Some(print.width);
+                    file.height = Some(print.height);
+                    file.quality = Some(format!("{} × {}", print.width, print.height));
+                    images.push((file, print));
+                }
+            }
+            for (category, list, max) in [
+                ("images", images, max),
+                ("comics", comics, max.min(MAX_COVER_DISTANCE)),
+            ] {
+                for members in group_by_look(list, max) {
+                    if distinct_copies(members.iter().map(|(f, _)| f)) < 2 {
+                        continue;
+                    }
+                    result.groups.push(look_group(category, members));
+                }
+            }
+
             result.groups.sort_by(|a, b| {
                 b.extra_bytes
                     .cmp(&a.extra_bytes)
@@ -963,6 +1108,134 @@ where
     });
     result.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(result)
+}
+
+/// How many separate copies: hard links of one file count once.
+fn distinct_copies<'a>(files: impl Iterator<Item = &'a SimilarFile>) -> usize {
+    let mut ids = HashSet::new();
+    files
+        .filter(|f| {
+            ids.insert(
+                f.file_id
+                    .clone()
+                    .unwrap_or_else(|| path_key(Path::new(&f.path))),
+            )
+        })
+        .count()
+}
+
+/// A file described by its name only.
+fn plain_file(f: &crate::walk::Found) -> SimilarFile {
+    SimilarFile {
+        path: f.path.to_string_lossy().into_owned(),
+        size: f.size,
+        modified: f.modified,
+        format: f
+            .path
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default(),
+        title: f.path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        author: None,
+        year: None,
+        quality: None,
+        from_tags: false,
+        file_id: file_identity(&f.path),
+        duration_ms: None,
+        width: None,
+        height: None,
+    }
+}
+
+/// Pictures this close in shape (width / height) can be the same picture.
+fn same_shape(a: &Fingerprint, b: &Fingerprint) -> bool {
+    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+        return true;
+    }
+    let ra = a.width as f64 / a.height as f64;
+    let rb = b.width as f64 / b.height as f64;
+    (ra / rb - 1.0).abs() <= 0.12
+}
+
+/// Sets of pictures that look alike: each set is one picture (the first by path) and every
+/// not yet matched picture within `max` bits of it, so sets never chain into each other.
+/// Each member comes with its distance from that first picture.
+fn group_by_look(
+    mut list: Vec<(SimilarFile, Fingerprint)>,
+    max: u32,
+) -> Vec<Vec<(SimilarFile, u32)>> {
+    list.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    let tree = BkTree::new(
+        &list
+            .iter()
+            .enumerate()
+            .map(|(i, (_, p))| (p.hash, i))
+            .collect::<Vec<_>>(),
+    );
+    let mut taken = vec![false; list.len()];
+    let mut sets = Vec::new();
+    for i in 0..list.len() {
+        if taken[i] {
+            continue;
+        }
+        let seed = list[i].1;
+        let mut near: Vec<(usize, u32)> = tree
+            .within(seed.hash, max)
+            .into_iter()
+            .filter(|&(j, _)| !taken[j] && same_shape(&seed, &list[j].1))
+            .collect();
+        near.sort();
+        for &(j, _) in &near {
+            taken[j] = true;
+        }
+        if near.len() >= 2 {
+            sets.push(near);
+        }
+    }
+    let mut slots: Vec<Option<SimilarFile>> = list.into_iter().map(|(f, _)| Some(f)).collect();
+    sets.into_iter()
+        .map(|near| {
+            near.into_iter()
+                .filter_map(|(j, d)| Some((slots[j].take()?, d)))
+                .collect()
+        })
+        .collect()
+}
+
+fn look_group(category: &str, members: Vec<(SimilarFile, u32)>) -> SimilarGroup {
+    let furthest = members.iter().map(|(_, d)| *d).max().unwrap_or(0);
+    let mut files: Vec<SimilarFile> = members.into_iter().map(|(f, _)| f).collect();
+    files.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
+    let keep = suggest_keep(category, &files);
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let same_size = files
+        .iter()
+        .all(|f| (f.width, f.height) == (files[0].width, files[0].height));
+    let reason = match (category, furthest) {
+        ("comics", 0) => "same cover",
+        ("comics", _) => "covers look alike",
+        (_, 0) if same_size => "same picture",
+        (_, 0) => "same picture, other size",
+        _ => "pictures look alike",
+    };
+    let label = if category == "comics" {
+        label_of(category, &files[keep], None)
+    } else {
+        files[keep].title.clone().unwrap_or_default()
+    };
+    SimilarGroup {
+        id: 0,
+        category: category.to_string(),
+        label,
+        reason: reason.to_string(),
+        extra_bytes: total - files[keep].size,
+        total_bytes: total,
+        suggested_keep: keep,
+        files,
+        // Several bits differ: worth a look before removing anything.
+        fuzzy: furthest > 3,
+        visual: true,
+    }
 }
 
 fn make_item(
@@ -1028,6 +1301,8 @@ fn make_item(
             from_tags: meta.source == MetaSource::Tags,
             file_id: file_identity(&f.path),
             duration_ms: meta.duration_ms,
+            width: None,
+            height: None,
         },
         category,
         key,
