@@ -543,7 +543,13 @@ mod organize {
 
         let plan =
             plan_organize(&options(&src, &dest), &AtomicBool::new(false), |_, _| {}).unwrap();
-        let by_from = |s: &str| plan.iter().find(|m| m.from.contains(s)).unwrap().clone();
+        // Paths use '\\' on Windows; compare with '/'.
+        let by_from = |s: &str| {
+            plan.iter()
+                .find(|m| m.from.replace('\\', "/").contains(s))
+                .unwrap()
+                .clone()
+        };
         assert_eq!(
             rel(&dest, &by_from("a/Ann").to),
             "Ebooks/Ann/Ann - Book.pdf"
