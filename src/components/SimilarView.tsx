@@ -39,6 +39,7 @@ function details(f: SimilarFile): string {
     f.author && `Author: ${f.author}`,
     f.year && `Year: ${f.year}`,
     f.quality && `Quality: ${f.quality}`,
+    f.durationMs && `Length: ${formatDuration(f.durationMs)}`,
   ].filter(Boolean);
   return `${parts.join("\n")}\n(${f.fromTags ? "read from the file's own information" : "guessed from the file name"})`;
 }
@@ -352,7 +353,9 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
             <section key={g.id} className="group card">
               <header>
                 <strong>{g.label}</strong>
-                <span className="tag lib">{g.reason}</span>
+                <span className={`tag ${g.fuzzy ? "link" : "lib"}`} title={g.fuzzy ? "The names differ a little; check before removing anything." : undefined}>
+                  {g.reason}
+                </span>
                 <span className="hint">
                   {plural(g.files.length, "file")} · {formatBytes(g.extraBytes)} besides the suggested copy
                 </span>
@@ -396,6 +399,7 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
                         <td>
                           {f.format}
                           {f.quality && <span className="hint"> · {f.quality}</span>}
+                          {f.durationMs ? <span className="hint"> · {formatDuration(f.durationMs)}</span> : null}
                         </td>
                         <td className="date">
                           {formatBytes(f.size)} · {formatDate(f.modified)}

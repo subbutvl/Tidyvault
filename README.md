@@ -75,6 +75,12 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
     with the same show and `S01E02` / `1x02`.
   - Single-file audiobooks (M4B, or the only audio file in a folder) with the same title. Chapters
     of one audiobook are never matched with each other.
+  - Titles with a small typo or the words in another order still match (`Shawshank Redemtion`);
+    these sets are marked "similar title" so you check them first. Numbers must match exactly,
+    so sequels and volumes (`Saw II` / `Saw III`) never merge.
+  - Movie and audiobook lengths are read from the file (MKV/WebM, MP4/MOV, AVI, and audio tags)
+    and shown next to each file. Copies whose lengths clearly differ (another cut, or another
+    film with the same name) are split into separate sets.
   - It only suggests: nothing is ticked for you. Each set shows a suggested copy to keep (best
     quality, then EPUB / CBZ / M4B, then the largest), which you can change with ★. Ticked files go
     to the Recycle Bin after a confirmation, the kept copy must still be there and unchanged, and

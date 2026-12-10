@@ -156,10 +156,10 @@ function mockSimilar(): SimilarResult {
     return { id, category, label, reason, files, suggestedKeep: keep, totalBytes: total, extraBytes: total - files[keep].size };
   };
   const groups = [
-    group(0, "video", "Arrival (2016)", "same title and year", [
-      sf("D:\\Movies\\Arrival (2016)\\Arrival.2016.2160p.UHD.BluRay.Remux.mkv", 52_000, 300, { title: "Arrival", year: 2016, quality: "2160p Remux" }),
-      sf("E:\\Old Movies\\Arrival.2016.1080p.BluRay.x264.mkv", 9_800, 900, { title: "Arrival", year: 2016, quality: "1080p BluRay" }),
-      sf("E:\\Downloads\\Arrival (2016) [720p] WEB-DL.mp4", 1_400, 1200, { title: "Arrival", year: 2016, quality: "720p WEB-DL" }),
+    group(0, "video", "Arrival (2016)", "same title and year, same length", [
+      sf("D:\\Movies\\Arrival (2016)\\Arrival.2016.2160p.UHD.BluRay.Remux.mkv", 52_000, 300, { title: "Arrival", year: 2016, quality: "2160p Remux", durationMs: 6_984_000 }),
+      sf("E:\\Old Movies\\Arrival.2016.1080p.BluRay.x264.mkv", 9_800, 900, { title: "Arrival", year: 2016, quality: "1080p BluRay", durationMs: 6_979_000 }),
+      sf("E:\\Downloads\\Arrival (2016) [720p] WEB-DL.mp4", 1_400, 1200, { title: "Arrival", year: 2016, quality: "720p WEB-DL", durationMs: 6_981_000 }),
     ], 0),
     group(1, "video", "Severance · S1E2", "same title", [
       sf("D:\\TV\\Severance\\Severance.S01E02.1080p.WEB-DL.mkv", 2_100, 200, { title: "Severance", quality: "1080p WEB-DL" }),
@@ -178,6 +178,10 @@ function mockSimilar(): SimilarResult {
       sf("D:\\Audiobooks\\Frank Herbert\\Children of Dune.m4b", 610, 100, { title: "Children of Dune", author: "Frank Herbert", fromTags: true }),
       sf("E:\\Backup\\Frank Herbert - Children of Dune.m4b", 480, 1500, { title: "Children of Dune", author: "Frank Herbert" }),
     ], 0),
+    { ...group(5, "ebooks", "The Shawshank Redemption · Stephen King", "similar title and author", [
+      sf("D:\\Ebooks\\Stephen King\\The Shawshank Redemption.epub", 0.4, 300, { title: "The Shawshank Redemption", author: "Stephen King", fromTags: true }),
+      sf("E:\\Old\\Stephen King - Shawshank Redemtion.pdf", 3.2, 2400, { title: "Shawshank Redemtion", author: "Stephen King" }),
+    ], 0), fuzzy: true },
   ];
   return { groups, filesScanned: 18_432, cancelled: false, elapsedMs: 41_000, errors: [], errorCount: 0 };
 }

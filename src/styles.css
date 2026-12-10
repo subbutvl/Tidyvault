@@ -685,10 +685,10 @@ table.plan td:last-child {
   width: auto;
 }
 .similar .group th:nth-child(2) {
-  width: 36%;
+  width: 32%;
 }
 .similar .group th:nth-child(4) {
-  width: 150px;
+  width: 240px;
 }
 .similar .group th:nth-child(5) {
   width: 205px;

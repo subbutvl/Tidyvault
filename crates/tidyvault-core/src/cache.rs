@@ -17,7 +17,7 @@ pub type MetaRow = (String, u64, i64, String, crate::metadata::FileMeta);
 const SCHEMA_VERSION: i32 = 4;
 
 /// Bump when the metadata readers change, so cached results from older readers are ignored.
-pub const META_VERSION: i64 = 1;
+pub const META_VERSION: i64 = 2;
 
 pub struct Cache {
     pub(crate) conn: Connection,
