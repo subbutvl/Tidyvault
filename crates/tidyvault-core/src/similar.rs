@@ -863,9 +863,27 @@ where
         let mut audio_per_dir: HashMap<String, usize> = HashMap::new();
         let mut chapters: BTreeMap<String, (PathBuf, Vec<&crate::walk::Found>)> = BTreeMap::new();
         let mut single_books: HashSet<String> = HashSet::new();
+        // The folder of the book a file belongs to: its own folder, or above that when it
+        // sits in a disc folder (`CD1`, `Disc 2`) inside the searched folders.
+        let book_dir = |p: &Path| -> Option<PathBuf> {
+            let d = p.parent()?;
+            let disc = d
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::walk::is_disc_name);
+            if disc && !opts.roots.iter().any(|r| r == d) {
+                if let Some(b) = d.parent() {
+                    if opts.roots.iter().any(|r| b.starts_with(r)) {
+                        return Some(b.to_path_buf());
+                    }
+                }
+            }
+            Some(d.to_path_buf())
+        };
         for f in &files {
             if category_of(&f.path) == "audio" {
-                if let Some(p) = f.path.parent() {
+                if let Some(p) = book_dir(&f.path) {
+                    let p = p.as_path();
                     let k = path_key(p);
                     *audio_per_dir.entry(k.clone()).or_default() += 1;
                     let ext = f
@@ -907,9 +925,8 @@ where
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let alone = p
-                    .parent()
-                    .map(|d| audio_per_dir.get(&path_key(d)).copied().unwrap_or(0) == 1)
+                let alone = book_dir(p)
+                    .map(|d| audio_per_dir.get(&path_key(&d)).copied().unwrap_or(0) == 1)
                     .unwrap_or(false);
                 if !(ext == "m4b" || ext == "aax" || alone) {
                     return None;
@@ -1204,8 +1221,9 @@ where
 
 /// A folder of audiobook chapters as one copy of a book. Its title and author are the ones
 /// most of its chapters carry in their tags (the album), else read from the folder's name;
-/// its length is the sum of the chapters'. Folders that hold other folders are left out,
-/// since removing one would take those too.
+/// its length is the sum of the chapters'. Chapters may sit in disc subfolders (`CD1`,
+/// `Disc 2`). Folders that hold other folders are left out, since removing one would take
+/// those too.
 fn folder_item(dir: &Path, chapters: &[&crate::walk::Found], metas: &[FileMeta]) -> Option<Item> {
     let stats = crate::walk::folder_stats(dir)?;
     if stats.has_subfolders {
@@ -1231,9 +1249,15 @@ fn folder_item(dir: &Path, chapters: &[&crate::walk::Found], metas: &[FileMeta])
         .collect();
     let name = dir.file_name()?.to_string_lossy().into_owned();
     let from_name = crate::metadata::parse_name(&name, "audio");
-    let title = most_common(tagged.iter().filter_map(|m| m.title.clone()).collect())
-        .or(from_name.title.clone())
-        .unwrap_or_else(|| name.clone());
+    let title = most_common(
+        tagged
+            .iter()
+            .filter_map(|m| m.title.as_deref())
+            .map(|t| crate::walk::strip_disc(t).to_string())
+            .collect(),
+    )
+    .or(from_name.title.clone())
+    .unwrap_or_else(|| name.clone());
     let author =
         most_common(tagged.iter().filter_map(|m| m.author.clone()).collect()).or(from_name.author);
     let year = tagged.iter().find_map(|m| m.year).or(from_name.year);

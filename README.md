@@ -77,6 +77,8 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
     a folder of chapters (MP3…), so an M4B also matches an old MP3 rip of the same book. A folder
     is one copy: its title and author come from most chapters' tags (else the folder name), its
     length is the sum of the chapters, and removing it sends the whole folder to the Recycle Bin.
+    Chapters split over disc subfolders (`CD1`, `Disc 2`) count as one book too, and a disc
+    name in the album tag (`Dune (Disc 1)`) is ignored.
     Folders that hold other folders are left out. Chapters are never matched with each other.
   - Titles with a small typo or the words in another order still match (`Shawshank Redemtion`);
     these sets are marked "similar title" so you check them first. Numbers must match exactly,

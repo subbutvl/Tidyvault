@@ -108,8 +108,17 @@ audio title matching, so folders and M4Bs group together. `RemoveRequest.folder`
 inside it); the kept copy can be a file or a folder. Undo restores the folder from the Recycle
 Bin by name like a file.
 
-Later ideas: comic pages beyond the cover, HEIC (needs libheif or Windows' HEIF extension),
-audiobooks split into CD1/CD2 subfolders.
+Phase 12: audiobooks on discs. `walk::is_disc_name` spots disc folders (`CD1`, `Disc 2`,
+`Dune (Disk 3 of 4)`: a word cd/disc/disk then a number of up to three digits).
+`walk::folder_stats` reads disc subfolders one level down as part of the folder (`discs`
+counts them; any other subfolder, or a folder inside a disc, still sets `has_subfolders`).
+In `find_similar` a track in a disc folder belongs to the folder above it, so the book is one
+`SimilarFile` and a one-track-per-disc book is no longer taken as separate single-file books.
+This only happens when the folder above is inside the searched folders, so searching a disc
+folder alone never reaches above it. `walk::strip_disc` takes `(Disc 1)`/`- CD2` off album
+tags before the most-common vote. Removal and the kept-copy check use the same `folder_stats`.
+
+Later ideas: comic pages beyond the cover, HEIC (needs libheif or Windows' HEIF extension).
 
 ## Cache schema
 

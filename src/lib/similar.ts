@@ -4,7 +4,7 @@ export const SIMILAR_KINDS: { id: string; label: string; hint: string }[] = [
   { id: "ebooks", label: "Ebooks", hint: "same title and author in another format (PDF, EPUB, MOBI…)" },
   { id: "comics", label: "Comics", hint: "same series and issue (CBR, CBZ…), or the same cover" },
   { id: "video", label: "Movies & TV", hint: "same title and year, or the same episode, in another quality" },
-  { id: "audio", label: "Audiobooks", hint: "the same title as one M4B or a folder of chapters (MP3…)" },
+  { id: "audio", label: "Audiobooks", hint: "the same title as one M4B or a folder of chapters (MP3…), discs included" },
   { id: "images", label: "Images", hint: "the same picture at another size or quality (JPG, PNG, WEBP…)" },
 ];
 
