@@ -21,6 +21,10 @@ pub struct RemoveRequest {
     /// since the kept file might no longer hold the same content.
     #[serde(default)]
     pub keep_modified: Option<i64>,
+    /// Size of the kept copy as seen by the scan. Only needed when it may differ from `size`
+    /// (similar files); exact duplicates compare against `size`.
+    #[serde(default)]
+    pub keep_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,8 +73,13 @@ fn check_removable_inner(req: &RemoveRequest, same_size: bool) -> Result<(), Str
     }
     let keep = std::fs::metadata(&req.keep_path)
         .map_err(|_| "the copy being kept no longer exists; nothing was removed".to_string())?;
+    let expected_keep = if same_size {
+        Some(req.size)
+    } else {
+        req.keep_size
+    };
     if !keep.is_file()
-        || (same_size && keep.len() != req.size)
+        || expected_keep.is_some_and(|n| keep.len() != n)
         || (req.keep_modified.is_some() && modified_ms(&keep) != req.keep_modified)
     {
         return Err("the copy being kept has changed; nothing was removed".into());

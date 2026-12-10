@@ -56,6 +56,7 @@ describe("similar files", () => {
       size: 300,
       modified: 3000,
       keepModified: 1000,
+      keepSize: 100,
     });
     expect(tickedBytes(groups, new Map(), ticked)).toBe(600);
     // Keeping the PDF instead: the ticked EPUB goes, the PDF stays.

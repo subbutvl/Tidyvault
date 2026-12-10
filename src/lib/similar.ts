@@ -54,7 +54,7 @@ export function buildSimilarRequests(
     for (const f of g.files) {
       if (f.path === keepPath || !ticked.has(f.path) || seen.has(f.path)) continue;
       seen.add(f.path);
-      out.push({ path: f.path, keepPath, size: f.size, modified: f.modified, keepModified: kept.modified });
+      out.push({ path: f.path, keepPath, size: f.size, modified: f.modified, keepModified: kept.modified, keepSize: kept.size });
     }
   }
   return out;

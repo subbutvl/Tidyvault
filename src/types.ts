@@ -67,6 +67,7 @@ export interface RemoveRequest {
   size: number;
   modified: number | null;
   keepModified: number | null;
+  keepSize?: number | null;
 }
 
 export interface ActionOutcome {

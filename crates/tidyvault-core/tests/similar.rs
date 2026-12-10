@@ -213,6 +213,7 @@ fn similar_removal_keeps_a_different_sized_copy() {
         size: 300,
         modified: None,
         keep_modified: None,
+        keep_size: None,
     };
     assert!(
         check_removable(&req).is_err(),
@@ -229,6 +230,17 @@ fn similar_removal_keeps_a_different_sized_copy() {
         ..req.clone()
     };
     assert!(check_removable_similar(&same).is_err());
+    // The kept copy was swapped for a different file since the search.
+    let swapped = RemoveRequest {
+        keep_size: Some(99),
+        ..req.clone()
+    };
+    assert!(check_removable_similar(&swapped).is_err());
+    let known = RemoveRequest {
+        keep_size: Some(100),
+        ..req.clone()
+    };
+    assert!(check_removable_similar(&known).is_ok());
     let changed = RemoveRequest { size: 299, ..req };
     assert!(check_removable_similar(&changed).is_err());
 }
