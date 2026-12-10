@@ -390,3 +390,85 @@ fn audiobook_folders_are_one_copy() {
     std::fs::create_dir(d.join("audio/Frank Herbert - Dune/sub")).unwrap();
     assert!(check_removable_similar(&req).is_err());
 }
+
+#[test]
+fn audiobooks_on_discs_are_one_copy() {
+    use tidyvault_core::actions::{check_removable_similar, RemoveRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    put(d, "audio/Frank Herbert - Dune/CD1/01.mp3", 100);
+    put(d, "audio/Frank Herbert - Dune/CD1/02.mp3", 100);
+    put(d, "audio/Frank Herbert - Dune/CD2/01.mp3", 100);
+    put(d, "audio/Frank Herbert - Dune/cover.jpg", 7);
+    // One track per disc: still one book, not two single-file books.
+    put(d, "other/Frank Herbert - Dune/Disc 1/a.mp3", 150);
+    put(d, "other/Frank Herbert - Dune/Disc 2/b.mp3", 150);
+    put(d, "single/Frank Herbert - Dune.m4b", 300);
+
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let summary: Vec<Vec<String>> = res
+        .groups
+        .iter()
+        .map(|g| g.files.iter().map(|f| f.path.clone()).collect())
+        .collect();
+    assert_eq!(res.groups.len(), 1, "{summary:?}");
+    let g = &res.groups[0];
+    assert_eq!(g.files.len(), 3, "{summary:?}");
+    let audio = g.files.iter().find(|f| f.path.contains("audio")).unwrap();
+    assert!(audio.folder);
+    assert!(
+        audio.path.ends_with("Frank Herbert - Dune"),
+        "{}",
+        audio.path
+    );
+    assert_eq!(audio.file_count, Some(3));
+    assert_eq!(audio.size, 307);
+    let other = g.files.iter().find(|f| f.path.contains("other")).unwrap();
+    assert!(other.folder);
+    assert_eq!(other.file_count, Some(2));
+
+    let keep = g.files.iter().find(|f| !f.folder).unwrap();
+    let req = RemoveRequest {
+        path: audio.path.clone(),
+        keep_path: keep.path.clone(),
+        size: audio.size,
+        modified: audio.modified,
+        keep_modified: keep.modified,
+        keep_size: Some(keep.size),
+        folder: true,
+    };
+    assert!(check_removable_similar(&req).is_ok());
+    // A new track on a disc changes the folder.
+    put(d, "audio/Frank Herbert - Dune/CD2/02.mp3", 100);
+    assert!(check_removable_similar(&req).is_err());
+    std::fs::remove_file(d.join("audio/Frank Herbert - Dune/CD2/02.mp3")).unwrap();
+    assert!(check_removable_similar(&req).is_ok());
+    // A folder that is not a disc: refused.
+    std::fs::create_dir(d.join("audio/Frank Herbert - Dune/Extras")).unwrap();
+    assert!(check_removable_similar(&req).is_err());
+
+    // Searching only inside one disc folder: that disc stays on its own, nothing above it
+    // is ever taken.
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.join("audio/Frank Herbert - Dune/CD1")],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert!(res
+        .groups
+        .iter()
+        .flat_map(|g| &g.files)
+        .all(|f| f.path.contains("CD1")));
+}
