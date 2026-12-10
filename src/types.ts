@@ -174,6 +174,8 @@ export interface SimilarOptions {
   pictureDistance: number;
   /** Also match turned or mirrored copies of a picture. */
   matchTurned: boolean;
+  /** Also compare a few inner pages of comics nothing else matched (other covers). */
+  comparePages: boolean;
 }
 
 export interface SimilarFile {

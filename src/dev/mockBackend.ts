@@ -192,6 +192,10 @@ function mockSimilar(): SimilarResult {
       sf("D:\\Comics\\Paper Girls\\Paper Girls 001 (2015).cbz", 52, 700, { title: "Paper Girls", width: 1988, height: 3056 }),
       sf("E:\\Downloads\\pg_upload_final.cbz", 38, 60, { title: "pg_upload_final", width: 1325, height: 2037 }),
     ], 0), visual: true, fuzzy: true },
+    { ...group(8, "comics", "Monstress #1", "same inside pages, other cover", [
+      sf("D:\\Comics\\Monstress\\Monstress 001 (2015).cbr", 61, 800, { title: "Monstress", width: 1988, height: 3056 }),
+      sf("E:\\Downloads\\monstress_01_variant_cvr.cbz", 58, 90, { title: "monstress_01_variant_cvr", width: 1988, height: 3056 }),
+    ], 0), visual: true, fuzzy: true },
   ];
   return {
     groups: groups.slice(mockDismissed),

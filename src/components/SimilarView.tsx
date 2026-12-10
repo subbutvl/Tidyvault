@@ -293,6 +293,15 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
               />
               Also compare comic covers
             </label>
+            <label className="check" title="Finds the same comic under another cover, such as a variant cover or a rescan">
+              <input
+                type="checkbox"
+                checked={s.comparePages}
+                disabled={!s.kinds.includes("comics")}
+                onChange={(e) => set({ comparePages: e.target.checked })}
+              />
+              Also compare a few inside pages of comics
+            </label>
           </div>
           <p className="hint">
             Pictures are compared by a small fingerprint of how they look, kept for next time. Photos are turned

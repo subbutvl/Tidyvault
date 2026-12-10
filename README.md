@@ -94,6 +94,10 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
   - Comics (CBZ, CBR, CB7, CBT) with the same cover, even when their names say nothing (`pg_upload_final.cbz`).
     Only comics that no title matched are compared this way, and covers must match closely,
     since covers of one series share a layout. Turn it off with **Also compare comic covers**.
+  - Comics with a different cover but the same inside pages (variant covers, rescans with an added
+    credits page). A few pages a third and two thirds of the way in are fingerprinted and must
+    match both ways. Comics under 8 pages are skipped. Turn it off with **Also compare a few
+    inside pages of comics**.
   - Picture fingerprints are kept in the cache, so searching the same folders again is fast.
   - **Not a match** hides a set that isn't really copies, in this search and later ones. It comes
     back only if another matching file turns up. **Show them again** forgets those choices.

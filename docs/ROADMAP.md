@@ -118,13 +118,23 @@ This only happens when the folder above is inside the searched folders, so searc
 folder alone never reaches above it. `walk::strip_disc` takes `(Disc 1)`/`- CD2` off album
 tags before the most-common vote. Removal and the kept-copy check use the same `folder_stats`.
 
-Later ideas: comic pages beyond the cover, HEIC (needs libheif or Windows' HEIF extension).
+Phase 13: comic pages beyond the cover. `visual::fingerprint_comic_pages` samples the comic at
+a third and two thirds of the way in (`PAGE_POINTS`), and also fingerprints the pages up to
+`PAGE_SLACK` = 2 either side, never the cover. Comics under `MIN_PAGES` = 8 are skipped.
+`archive::for_entries` reads them in one pass (matters for solid 7z and RAR), hashing each page as it is read.
+`PagePrints::matches` requires both sample pages of one comic to look like (≤ 4 bits) a page
+around the same point of the other. `similar::group_by_pages` checks both directions and
+seeds each set from one comic, so sets don't chain. It only runs on comics that no title or
+cover matched (`SimilarOptions.compare_pages`, default on). Fingerprints are cached in
+`page_prints` (schema v8, `PAGES_VERSION`).
+
+Later ideas: HEIC (needs libheif or Windows' HEIF extension).
 
 ## Cache schema
 
 `files(path PRIMARY KEY, size, mtime, partial_hash, full_hash, seen_at, hidden)` with indexes on
 `size` and `full_hash`; `actions` (history), `metadata` (titles, authors…) and `fingerprints`
-(picture hashes and thumbnails, schema v5/v6) and `dismissed` ("not a match" pairs, schema v7). Hashes are only trusted if size and mtime still match. Schema changes bump
+(picture hashes and thumbnails, schema v5/v6) and `dismissed` ("not a match" pairs, schema v7), `page_prints` (comic inner pages, schema v8). Hashes are only trusted if size and mtime still match. Schema changes bump
 `PRAGMA user_version` in `cache.rs`.
 
 ## macOS later

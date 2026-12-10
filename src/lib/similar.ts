@@ -23,6 +23,7 @@ export interface SimilarSettings {
   compareCovers: boolean;
   pictureDistance: number;
   matchTurned: boolean;
+  comparePages: boolean;
 }
 
 export const DEFAULT_SIMILAR: SimilarSettings = {
@@ -34,6 +35,7 @@ export const DEFAULT_SIMILAR: SimilarSettings = {
   compareCovers: true,
   pictureDistance: 6,
   matchTurned: true,
+  comparePages: true,
 };
 
 export function toSimilarOptions(s: SimilarSettings): SimilarOptions {
@@ -46,6 +48,7 @@ export function toSimilarOptions(s: SimilarSettings): SimilarOptions {
     compareCovers: s.compareCovers,
     pictureDistance: s.pictureDistance,
     matchTurned: s.matchTurned,
+    comparePages: s.comparePages,
   };
 }
 

@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { SimilarFile, SimilarGroup } from "../types";
-import { buildSimilarRequests, filterSimilar, keptPath, tickedBytes, withoutSimilarPaths } from "./similar";
+import {
+  DEFAULT_SIMILAR,
+  buildSimilarRequests,
+  filterSimilar,
+  keptPath,
+  tickedBytes,
+  toSimilarOptions,
+  withoutSimilarPaths,
+} from "./similar";
 
 const f = (path: string, size: number, extra: Partial<SimilarFile> = {}): SimilarFile => ({
   path,
@@ -112,5 +120,12 @@ describe("similar files", () => {
     expect(filterSimilar(groups, "all", "arrival")).toHaveLength(1);
     expect(filterSimilar(groups, "all", "E:\\")).toHaveLength(1);
     expect(filterSimilar(groups, "all", "")).toHaveLength(2);
+  });
+});
+
+describe("toSimilarOptions", () => {
+  it("passes the inner-page setting through, on by default", () => {
+    expect(toSimilarOptions(DEFAULT_SIMILAR).comparePages).toBe(true);
+    expect(toSimilarOptions({ ...DEFAULT_SIMILAR, comparePages: false }).comparePages).toBe(false);
   });
 });

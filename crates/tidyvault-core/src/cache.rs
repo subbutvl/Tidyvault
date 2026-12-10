@@ -18,7 +18,10 @@ pub type MetaRow = (String, u64, i64, String, crate::metadata::FileMeta);
 /// could not be read or is plain, so it is not looked at again until it changes.
 pub type PrintRow = (String, u64, i64, Option<crate::visual::Fingerprint>);
 
-const SCHEMA_VERSION: i32 = 7;
+/// (path, size, mtime, inner-page fingerprints) to store after looking at a comic's pages.
+pub type PagesRow = (String, u64, i64, Option<crate::visual::PagePrints>);
+
+const SCHEMA_VERSION: i32 = 8;
 
 /// Bump when the metadata readers change, so cached results from older readers are ignored.
 pub const META_VERSION: i64 = 2;
@@ -150,6 +153,18 @@ impl Cache {
                  );",
             )?;
         }
+        if version < 8 {
+            // v8: fingerprints of a few inner pages of each comic.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS page_prints (
+                    path    TEXT PRIMARY KEY,
+                    size    INTEGER NOT NULL,
+                    mtime   INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    data    BLOB
+                 );",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -274,6 +289,53 @@ impl Cache {
                     print.map(|p| p.width as i64),
                     print.map(|p| p.height as i64),
                     print.as_ref().map(|p| p.thumb.to_vec()),
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Inner-page fingerprints made earlier for comics (path, size, mtime) that haven't
+    /// changed since. A `None` value: the comic was looked at and has no usable pages.
+    pub fn cached_page_prints(
+        &self,
+        files: &[(&str, u64, i64)],
+    ) -> Result<std::collections::HashMap<String, Option<crate::visual::PagePrints>>> {
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT data FROM page_prints
+             WHERE path = ?1 AND size = ?2 AND mtime = ?3 AND version = ?4",
+        )?;
+        for (path, size, mtime) in files {
+            let row = stmt
+                .query_row(
+                    params![path, *size as i64, mtime, crate::visual::PAGES_VERSION],
+                    |r| r.get::<_, Option<Vec<u8>>>(0),
+                )
+                .optional()?;
+            if let Some(data) = row {
+                let prints = data.and_then(|d| crate::visual::PagePrints::from_bytes(&d));
+                out.insert(path.to_string(), prints);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remember inner-page fingerprints: (path, size, mtime, prints).
+    pub fn store_page_prints(&mut self, rows: &[PagesRow]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO page_prints (path, size, mtime, version, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (path, size, mtime, prints) in rows {
+                stmt.execute(params![
+                    path,
+                    *size as i64,
+                    mtime,
+                    crate::visual::PAGES_VERSION,
+                    prints.as_ref().map(|p| p.to_bytes()),
                 ])?;
             }
         }
@@ -417,12 +479,14 @@ impl Cache {
             let mut stmt = tx.prepare_cached("DELETE FROM files WHERE path = ?1")?;
             let mut meta = tx.prepare_cached("DELETE FROM metadata WHERE path = ?1")?;
             let mut prints = tx.prepare_cached("DELETE FROM fingerprints WHERE path = ?1")?;
+            let mut pages = tx.prepare_cached("DELETE FROM page_prints WHERE path = ?1")?;
             let mut pairs = tx.prepare_cached("DELETE FROM dismissed WHERE a = ?1 OR b = ?1")?;
             for p in paths {
                 pairs.execute(params![p])?;
                 stmt.execute(params![p])?;
                 meta.execute(params![p])?;
                 prints.execute(params![p])?;
+                pages.execute(params![p])?;
             }
         }
         tx.commit()
@@ -440,6 +504,10 @@ impl Cache {
         )?;
         self.conn.execute(
             "UPDATE OR REPLACE fingerprints SET path = ?2 WHERE path = ?1",
+            params![from, to],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE page_prints SET path = ?2 WHERE path = ?1",
             params![from, to],
         )?;
         self.conn.execute(
@@ -470,7 +538,8 @@ impl Cache {
     /// Forget remembered files and hashes. The action history is kept so undo still works.
     pub fn clear(&mut self) -> Result<()> {
         self.conn.execute_batch(
-            "DELETE FROM files; DELETE FROM metadata; DELETE FROM fingerprints; VACUUM;",
+            "DELETE FROM files; DELETE FROM metadata; DELETE FROM fingerprints;
+             DELETE FROM page_prints; VACUUM;",
         )
     }
 }
@@ -525,6 +594,29 @@ mod tests {
         assert_eq!(c.hashes("old", 10, 1).unwrap().1.as_deref(), Some("f"));
         assert!(!c.files_with_sizes(&[10]).unwrap()[0].hidden);
         assert!(c.history(5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn page_prints_round_trip() {
+        let mut c = Cache::open_in_memory().unwrap();
+        let p = crate::visual::PagePrints {
+            pages: 24,
+            centers: [Some(7), None],
+            around: [vec![7, 9], vec![3]],
+        };
+        c.store_page_prints(&[
+            ("a".into(), 10, 1, Some(p.clone())),
+            ("b".into(), 5, 1, None),
+        ])
+        .unwrap();
+        let got = c
+            .cached_page_prints(&[("a", 10, 1), ("b", 5, 1), ("a", 10, 2)])
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["a"], Some(p));
+        assert_eq!(got["b"], None);
+        c.forget(&["a".into()]).unwrap();
+        assert!(c.cached_page_prints(&[("a", 10, 1)]).unwrap().is_empty());
     }
 
     #[test]

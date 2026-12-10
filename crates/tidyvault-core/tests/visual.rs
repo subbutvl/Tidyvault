@@ -522,3 +522,109 @@ fn cb7_and_cbt_covers_and_comic_info_are_read() {
         "{summary:?}"
     );
 }
+
+/// A page of random blocks: every seed looks different.
+fn page(seed: u32) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
+    let mut cells = [0u8; 64];
+    for c in cells.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *c = (x >> 24) as u8;
+    }
+    let img = ImageBuffer::from_fn(160, 240, |px, py| {
+        let l = cells[((py / 30) * 8 + px / 20) as usize];
+        Rgb([l, l, l])
+    });
+    encode(&img, ImageFormat::Png)
+}
+
+/// A comic: a cover, then the pages, named in order.
+fn comic_pages(cover: u32, pages: &[u32]) -> Vec<(String, Vec<u8>)> {
+    let mut out = vec![("000.png".to_string(), page(cover))];
+    for (i, p) in pages.iter().enumerate() {
+        out.push((format!("{:03}.png", i + 1), page(*p)));
+    }
+    out
+}
+
+fn refs(pages: &[(String, Vec<u8>)]) -> Vec<(&str, Vec<u8>)> {
+    pages.iter().map(|(n, b)| (n.as_str(), b.clone())).collect()
+}
+
+#[test]
+fn comics_with_other_covers_match_by_inner_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let inside: Vec<u32> = (100..120).collect();
+    // The same pages under another cover, with a scanner's credits page added up front.
+    let mut rescan = vec![999];
+    rescan.extend(&inside);
+    let other: Vec<u32> = (200..220).collect();
+    cbz(&d.join("Alpha Strike.cbz"), &refs(&comic_pages(1, &inside)));
+    cbr(
+        &d.join("Variant Edition.cbr"),
+        &refs(&comic_pages(2, &rescan)),
+    );
+    cb7(
+        &d.join("Something Else.cb7"),
+        &refs(&comic_pages(3, &other)),
+    );
+    // Too short to sample: compared by cover only.
+    cbt(
+        &d.join("Short One.cbt"),
+        &refs(&comic_pages(4, &inside[..4])),
+    );
+    cbt(
+        &d.join("Long One.cbt"),
+        &refs(&comic_pages(5, &(300..320).collect::<Vec<_>>())),
+    );
+    // Every archive kind is read in one pass; samples skip the cover.
+    use tidyvault_core::visual::fingerprint_comic_pages;
+    for f in [
+        "Alpha Strike.cbz",
+        "Variant Edition.cbr",
+        "Something Else.cb7",
+        "Long One.cbt",
+    ] {
+        let p = fingerprint_comic_pages(&d.join(f)).unwrap_or_else(|| panic!("{f}"));
+        assert!(p.centers.iter().all(|c| c.is_some()), "{f}");
+        assert_eq!(p.around.iter().map(|a| a.len()).sum::<usize>(), 10, "{f}");
+    }
+    assert!(fingerprint_comic_pages(&d.join("Short One.cbt")).is_none());
+
+    let opts = SimilarOptions {
+        roots: vec![d.to_path_buf()],
+        categories: vec!["comics".into()],
+        ..Default::default()
+    };
+    let mut cache = Cache::open_in_memory().unwrap();
+    for _ in 0..2 {
+        // The second run reads the page fingerprints from the cache.
+        let res =
+            find_similar_cached(&opts, Some(&mut cache), &AtomicBool::new(false), |_| {}).unwrap();
+        let names: Vec<Vec<String>> = res
+            .groups
+            .iter()
+            .map(|g| g.files.iter().map(|f| name(&f.path)).collect())
+            .collect();
+        assert_eq!(res.groups.len(), 1, "{names:?}");
+        let g = &res.groups[0];
+        assert_eq!(g.reason, "same inside pages, other cover");
+        let mut got = names[0].clone();
+        got.sort();
+        assert_eq!(got, ["Alpha Strike.cbz", "Variant Edition.cbr"]);
+    }
+
+    let res = find_similar(
+        &SimilarOptions {
+            compare_pages: false,
+            ..opts.clone()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert!(res.groups.is_empty());
+}

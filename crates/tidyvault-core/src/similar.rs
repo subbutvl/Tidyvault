@@ -30,6 +30,8 @@ pub const SIMILAR_CATEGORIES: &[&str] = &["ebooks", "comics", "video", "audio", 
 pub const MAX_PICTURE_DISTANCE: u32 = 12;
 /// Covers of one series share a layout, so covers must match more closely than images.
 const MAX_COVER_DISTANCE: u32 = 4;
+/// Inner pages must match as closely as covers: pages of one series share a layout too.
+const MAX_PAGE_DISTANCE: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -47,6 +49,9 @@ pub struct SimilarOptions {
     pub picture_distance: u32,
     /// Also match pictures that are turned or mirrored copies of each other.
     pub match_turned: bool,
+    /// Also compare a few inner pages of comics that neither title nor cover matched, to
+    /// find copies with another cover (variant covers, rescans).
+    pub compare_pages: bool,
 }
 
 impl Default for SimilarOptions {
@@ -60,6 +65,7 @@ impl Default for SimilarOptions {
             compare_covers: true,
             picture_distance: 6,
             match_turned: true,
+            compare_pages: true,
         }
     }
 }
@@ -1194,6 +1200,40 @@ where
                 }
             }
 
+            // Comics nothing matched yet: compare a few inner pages.
+            if opts.compare_pages && cats.contains(&"comics") && !cancel.load(Ordering::Relaxed) {
+                let grouped: HashSet<String> = result
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.files.iter().map(|f| f.path.clone()))
+                    .collect();
+                let left: Vec<&crate::walk::Found> = files
+                    .iter()
+                    .filter(|f| {
+                        wanted(&f.path) == Some("comics")
+                            && !grouped.contains(f.path.to_string_lossy().as_ref())
+                    })
+                    .collect();
+                let paged = page_prints(&left, cache.as_deref_mut(), &pool, cancel);
+                let list: Vec<(SimilarFile, visual::PagePrints)> = paged
+                    .into_iter()
+                    .map(|(f, p)| {
+                        let path = f.path.to_string_lossy().into_owned();
+                        let file = comic_files
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| plain_file(f));
+                        (file, p)
+                    })
+                    .collect();
+                for files in group_by_pages(list) {
+                    if distinct_copies(files.iter()) < 2 {
+                        continue;
+                    }
+                    result.groups.push(pages_group(files));
+                }
+            }
+
             // Sets the user said are not copies stay hidden.
             if let Some(c) = cache.as_deref() {
                 let before = result.groups.len();
@@ -1217,6 +1257,116 @@ where
     });
     result.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(result)
+}
+
+/// Inner-page fingerprints of `comics`, from the cache where they haven't changed.
+fn page_prints<'a>(
+    comics: &[&'a crate::walk::Found],
+    cache: Option<&mut crate::cache::Cache>,
+    pool: &rayon::ThreadPool,
+    cancel: &AtomicBool,
+) -> Vec<(&'a crate::walk::Found, visual::PagePrints)> {
+    let keys: Vec<(&str, u64, i64)> = comics
+        .iter()
+        .filter_map(|f| Some((f.path.to_str()?, f.size, f.modified?)))
+        .collect();
+    let known = cache
+        .as_deref()
+        .and_then(|c| c.cached_page_prints(&keys).ok())
+        .unwrap_or_default();
+    let fresh: Mutex<Vec<crate::cache::PagesRow>> = Mutex::new(Vec::new());
+    let out = pool.install(|| {
+        comics
+            .par_iter()
+            .filter_map(|f| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let key = f.path.to_string_lossy();
+                let prints = match known.get(key.as_ref()) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = visual::fingerprint_comic_pages(&f.path);
+                        if let (Some(m), Ok(mut rows)) = (f.modified, fresh.lock()) {
+                            rows.push((key.into_owned(), f.size, m, p.clone()));
+                        }
+                        p
+                    }
+                };
+                Some((*f, prints?))
+            })
+            .collect()
+    });
+    if let (Some(c), Ok(rows)) = (cache, fresh.into_inner()) {
+        if !rows.is_empty() {
+            let _ = c.store_page_prints(&rows);
+        }
+    }
+    out
+}
+
+/// Comics whose inner pages match, each set seeded by one comic in path order and holding
+/// only comics that match the seed both ways, so sets don't chain.
+fn group_by_pages(mut list: Vec<(SimilarFile, visual::PagePrints)>) -> Vec<Vec<SimilarFile>> {
+    list.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    let index: Vec<(u64, usize)> = list
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (_, p))| p.around[0].iter().map(move |h| (*h, i)))
+        .collect();
+    let tree = visual::BkTree::new(&index);
+    let mut taken = vec![false; list.len()];
+    let mut out = Vec::new();
+    for i in 0..list.len() {
+        if taken[i] {
+            continue;
+        }
+        let Some(center) = list[i].1.centers[0] else {
+            continue;
+        };
+        let mut near: Vec<usize> = tree
+            .within(center, MAX_PAGE_DISTANCE)
+            .into_iter()
+            .map(|(j, _)| j)
+            .filter(|j| *j != i && !taken[*j])
+            .filter(|j| {
+                list[i].1.matches(&list[*j].1, MAX_PAGE_DISTANCE)
+                    && list[*j].1.matches(&list[i].1, MAX_PAGE_DISTANCE)
+            })
+            .collect();
+        near.sort_unstable();
+        near.dedup();
+        if near.is_empty() {
+            continue;
+        }
+        taken[i] = true;
+        let mut set = vec![list[i].0.clone()];
+        for j in near {
+            taken[j] = true;
+            set.push(list[j].0.clone());
+        }
+        out.push(set);
+    }
+    out
+}
+
+fn pages_group(mut files: Vec<SimilarFile>) -> SimilarGroup {
+    files.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
+    let keep = suggest_keep("comics", &files);
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    SimilarGroup {
+        id: 0,
+        category: "comics".to_string(),
+        label: label_of("comics", &files[keep], None),
+        reason: "same inside pages, other cover".to_string(),
+        extra_bytes: total - files[keep].size,
+        total_bytes: total,
+        suggested_keep: keep,
+        files,
+        // The covers differ: worth a look before removing anything.
+        fuzzy: true,
+        visual: true,
+    }
 }
 
 /// A folder of audiobook chapters as one copy of a book. Its title and author are the ones

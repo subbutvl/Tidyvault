@@ -8,6 +8,7 @@
 //! differ in about half of them. Rotated or mirrored copies are found by hashing the thumbnail
 //! turned each of the eight ways ([`Fingerprint::turned`]). Heavily cropped copies are not.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Seek};
 use std::path::Path;
@@ -87,6 +88,15 @@ pub fn fingerprint_file(path: &Path) -> Option<Fingerprint> {
 
 /// Fingerprint of a comic's cover: the first picture in a comic archive, in page order.
 pub fn fingerprint_comic_cover(path: &Path) -> Option<Fingerprint> {
+    let names = comic_pictures(path)?;
+    let first = names.first()?;
+    let bytes = crate::archive::read_entry(path, first, MAX_PICTURE_BYTES)?;
+    fingerprint_bytes(&bytes, &ext_of(first))
+}
+
+/// The pictures of a comic in page order (natural order of names), without macOS extras and
+/// hidden files.
+fn comic_pictures(path: &Path) -> Option<Vec<String>> {
     let mut names: Vec<String> = crate::archive::entry_names(path)?
         .into_iter()
         .filter(|n| {
@@ -97,9 +107,118 @@ pub fn fingerprint_comic_cover(path: &Path) -> Option<Fingerprint> {
         })
         .collect();
     names.sort_by(|a, b| natural_cmp(a, b));
-    let first = names.first()?;
-    let bytes = crate::archive::read_entry(path, first, MAX_PICTURE_BYTES)?;
-    fingerprint_bytes(&bytes, &ext_of(first))
+    Some(names)
+}
+
+/// Bump when inner-page fingerprints change.
+pub const PAGES_VERSION: i64 = 1;
+/// Comics with fewer pages are compared by cover only.
+pub const MIN_PAGES: usize = 8;
+/// Pages either side of each sample point that are fingerprinted too, so a copy with an
+/// extra page or two (a scanner's credits page) still lines up.
+pub const PAGE_SLACK: usize = 2;
+/// Where in the comic the sample points are: a third and two thirds of the way in.
+pub const PAGE_POINTS: usize = 2;
+
+/// Fingerprints of a few inner pages of a comic: for each sample point, the page there and
+/// the pages around it. Used to match copies whose covers differ (variant covers, rescans).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PagePrints {
+    /// Pages in the comic.
+    pub pages: u32,
+    /// For each sample point, the hash of the page at that point (`None`: blank or unreadable).
+    pub centers: [Option<u64>; PAGE_POINTS],
+    /// For each sample point, hashes of the pages around it (the center included).
+    pub around: [Vec<u64>; PAGE_POINTS],
+}
+
+impl PagePrints {
+    /// Page index of each sample point in a comic of `pages` pages.
+    pub fn point(pages: usize, i: usize) -> usize {
+        pages * (i + 1) / (PAGE_POINTS + 1)
+    }
+
+    /// Stored form: pages, then per point the center (0 = none) and its neighbours.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.pages.to_le_bytes().to_vec();
+        for i in 0..PAGE_POINTS {
+            out.extend(self.centers[i].unwrap_or(0).to_le_bytes());
+            out.push(self.around[i].len() as u8);
+            for h in &self.around[i] {
+                out.extend(h.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = b.get(at..at + n)?;
+            at += n;
+            Some(s)
+        };
+        let pages = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let mut out = PagePrints {
+            pages,
+            ..Default::default()
+        };
+        for i in 0..PAGE_POINTS {
+            let c = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            out.centers[i] = (c != 0).then_some(c);
+            let n = take(1)?[0] as usize;
+            for _ in 0..n {
+                out.around[i].push(u64::from_le_bytes(take(8)?.try_into().ok()?));
+            }
+        }
+        Some(out)
+    }
+
+    /// Both sample points of `self` have a page that looks like one around the same point of
+    /// `other`, within `max` bits.
+    pub fn matches(&self, other: &PagePrints, max: u32) -> bool {
+        (0..PAGE_POINTS).all(|i| {
+            self.centers[i].is_some_and(|c| other.around[i].iter().any(|h| distance(c, *h) <= max))
+        })
+    }
+}
+
+/// Fingerprint the inner sample pages of a comic. `None` if it is too short to sample or
+/// can't be read.
+pub fn fingerprint_comic_pages(path: &Path) -> Option<PagePrints> {
+    let names = comic_pictures(path)?;
+    let n = names.len();
+    if n < MIN_PAGES {
+        return None;
+    }
+    // Page 0 is the cover: never sampled.
+    let ranges: Vec<std::ops::RangeInclusive<usize>> = (0..PAGE_POINTS)
+        .map(|i| {
+            let p = PagePrints::point(n, i);
+            p.saturating_sub(PAGE_SLACK).max(1)..=(p + PAGE_SLACK).min(n - 1)
+        })
+        .collect();
+    let mut wanted: Vec<String> = ranges
+        .iter()
+        .flat_map(|r| r.clone().map(|i| names[i].clone()))
+        .collect();
+    wanted.dedup();
+    // Each page is hashed as it is read and then dropped: one page is in memory at a time.
+    let mut hashes: HashMap<String, u64> = HashMap::new();
+    crate::archive::for_entries(path, &wanted, MAX_PICTURE_BYTES, |name, bytes| {
+        if let Some(p) = fingerprint_bytes(&bytes, &ext_of(&name)) {
+            hashes.insert(name, p.hash);
+        }
+    });
+    let mut out = PagePrints {
+        pages: n as u32,
+        ..Default::default()
+    };
+    for (i, r) in ranges.into_iter().enumerate() {
+        out.centers[i] = hashes.get(&names[PagePrints::point(n, i)]).copied();
+        out.around[i] = r.filter_map(|j| hashes.get(&names[j]).copied()).collect();
+    }
+    out.centers.iter().any(|c| c.is_some()).then_some(out)
 }
 
 /// Fingerprint of a picture held in memory; `ext` is its lower-case extension.
