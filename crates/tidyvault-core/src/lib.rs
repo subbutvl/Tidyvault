@@ -11,6 +11,8 @@ pub mod metadata;
 pub mod model;
 pub mod organize;
 pub mod scan;
+pub mod similar;
+pub mod walk;
 
 pub use cache::Cache;
 pub use model::*;

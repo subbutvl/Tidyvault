@@ -370,6 +370,8 @@ export function OrganizeView({ groups, onBack, onOpenHistory }: {
           <span className="hint">
             {" "}
             · {sum.inPlace.toLocaleString()} already in place · {sum.noRule.toLocaleString()} without a rule
+            {sum.alreadyThere > 0 &&
+              ` · ${sum.alreadyThere.toLocaleString()} left alone because an identical copy is already there`}
             {sum.renamed > 0 && ` · ${sum.renamed.toLocaleString()} numbered because the name was taken`} ·{" "}
             {sum.fromTags.toLocaleString()} named from the file's own information · {formatDuration(plan!.elapsedMs)}
           </span>
@@ -446,6 +448,10 @@ export function OrganizeView({ groups, onBack, onOpenHistory }: {
                           {m.renamed && <span className="tag lib">name taken</span>}
                           {m.meta.source === "tags" && <span className="tag keep">from file info</span>}
                         </>
+                      ) : m.status === "alreadyThere" ? (
+                        <span className="hint" title={m.to}>
+                          identical copy already at {relativeTo(m.to, planTarget)} – stays; remove it in Find duplicates
+                        </span>
                       ) : (
                         <span className="hint">{m.status === "inPlace" ? "already in place" : "no rule – stays"}</span>
                       )}

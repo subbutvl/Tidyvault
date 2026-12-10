@@ -13,6 +13,8 @@ import type {
   RemoveRequest,
   ScanOptions,
   ScanResult,
+  SimilarOptions,
+  SimilarResult,
 } from "./types";
 
 export const api = {
@@ -24,6 +26,8 @@ export const api = {
   planOrganize: (options: OrganizeOptions) => invoke<OrganizePlan>("plan_organize", { options }),
   applyOrganize: (requests: MoveRequest[], removeEmptyIn: string[]) =>
     invoke<ActionOutcome[]>("apply_organize", { requests, removeEmptyIn }),
+  findSimilar: (options: SimilarOptions) => invoke<SimilarResult>("find_similar", { options }),
+  recycleSimilar: (requests: RemoveRequest[]) => invoke<ActionOutcome[]>("recycle_similar_files", { requests }),
   listHistory: (limit = 50) => invoke<HistoryBatch[]>("list_history", { limit }),
   undoBatch: (batchId: number) => invoke<ActionOutcome[]>("undo_batch", { batchId }),
   revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
@@ -34,6 +38,8 @@ export const api = {
     listen<Progress>("scan-progress", (e) => cb(e.payload)),
   onOrganizeProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
     listen<Progress>("organize-progress", (e) => cb(e.payload)),
+  onSimilarProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
+    listen<Progress>("similar-progress", (e) => cb(e.payload)),
   onApplyProgress: (cb: (p: ApplyProgress) => void): Promise<UnlistenFn> =>
     listen<ApplyProgress>("organize-apply-progress", (e) => cb(e.payload)),
 };

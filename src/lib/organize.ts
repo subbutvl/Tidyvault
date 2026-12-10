@@ -51,6 +51,8 @@ export const PLACEHOLDER_HELP: [string, string][] = [
   ["{category}", "Ebooks, Comics, Audio, Video…"],
   ["{modifiedYear}", "year the file was last changed"],
   ["{modifiedMonth}", "month the file was last changed (01–12)"],
+  ["{parent}", "name of the folder the file is in now"],
+  ["{series|Standalone}", "fallback: the first value that isn't empty, e.g. {series|{parent}}"],
 ];
 
 export interface OrganizeSettings {
@@ -122,12 +124,13 @@ export interface PlanSummary {
   moveBytes: number;
   inPlace: number;
   noRule: number;
+  alreadyThere: number;
   renamed: number;
   fromTags: number;
 }
 
 export function summarizePlan(plan: OrganizePlan): PlanSummary {
-  const s: PlanSummary = { move: 0, moveBytes: 0, inPlace: 0, noRule: 0, renamed: 0, fromTags: 0 };
+  const s: PlanSummary = { move: 0, moveBytes: 0, inPlace: 0, noRule: 0, alreadyThere: 0, renamed: 0, fromTags: 0 };
   for (const m of plan.moves) {
     if (m.status === "move") {
       s.move++;
@@ -135,6 +138,7 @@ export function summarizePlan(plan: OrganizePlan): PlanSummary {
       if (m.renamed) s.renamed++;
       if (m.meta.source === "tags") s.fromTags++;
     } else if (m.status === "inPlace") s.inPlace++;
+    else if (m.status === "alreadyThere") s.alreadyThere++;
     else s.noRule++;
   }
   return s;

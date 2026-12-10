@@ -9,19 +9,18 @@
 use crate::actions::{now_ms, same_contents, temp_sibling, ActionOutcome};
 use crate::cache::Cache;
 use crate::fileid::{is_cross_device, rename_no_replace};
-use crate::filters::{
-    extension_matches, is_hidden, is_skipped_dir_name, normalize_extensions, EXTENSION_GROUPS,
-};
+use crate::filters::EXTENSION_GROUPS;
 use crate::history::{ActionKind, LogEntry};
 use crate::metadata::{read_metadata, FileMeta};
 use crate::model::{Phase, Progress};
+use crate::walk::{path_key, to_ms, walk_files, WalkOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Category for files whose extension is in no built-in group.
 pub const OTHER: &str = "other";
@@ -39,6 +38,7 @@ pub const PLACEHOLDERS: &[&str] = &[
     "initial",
     "modifiedYear",
     "modifiedMonth",
+    "parent",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +82,9 @@ pub enum PlanStatus {
     InPlace,
     /// No rule for this kind of file; it stays where it is.
     NoRule,
+    /// A byte-identical copy is already at the rule's path (`to`). The file is left alone;
+    /// Find duplicates can remove the extra copy.
+    AlreadyThere,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,18 +165,11 @@ pub fn validate_template(t: &str) -> Result<(), String> {
     }
     let mut rest = t;
     while let Some(open) = rest.find('{') {
-        let close = rest[open..].find('}').ok_or("a { has no matching }")? + open;
-        let name = &rest[open + 1..close];
-        if !PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(name)) {
-            return Err(format!(
-                "unknown placeholder {{{name}}}; use one of {}",
-                PLACEHOLDERS
-                    .iter()
-                    .map(|p| format!("{{{p}}}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
+        if rest[..open].contains('}') {
+            return Err("a } has no matching {".into());
         }
+        let close = find_close(rest, open).ok_or("a { has no matching }")?;
+        validate_expr(&rest[open + 1..close])?;
         rest = &rest[close + 1..];
     }
     if rest.contains('}') {
@@ -182,6 +178,84 @@ pub fn validate_template(t: &str) -> Result<(), String> {
     for comp in t.split(['/', '\\']) {
         if comp.trim() == ".." || comp.trim() == "." {
             return Err("\".\" and \"..\" are not allowed in a rule".into());
+        }
+    }
+    Ok(())
+}
+
+/// Index of the `}` that closes the `{` at `open`, allowing nested braces.
+fn find_close(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split the inside of `{...}` on `|` at the top level: `series|{parent}|Misc`.
+fn split_alternatives(expr: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, c) in expr.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                out.push(&expr[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&expr[start..]);
+    out
+}
+
+fn is_placeholder(name: &str) -> bool {
+    PLACEHOLDERS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(name.trim()))
+}
+
+fn unknown_placeholder(name: &str) -> String {
+    format!(
+        "unknown placeholder {{{name}}}; use one of {}",
+        PLACEHOLDERS
+            .iter()
+            .map(|p| format!("{{{p}}}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// Check the inside of one `{...}`. The first part must be a placeholder; later parts
+/// (after `|`) are fallbacks: another placeholder, text with placeholders, or plain text.
+fn validate_expr(expr: &str) -> Result<(), String> {
+    let alts = split_alternatives(expr);
+    if !is_placeholder(alts[0]) {
+        return Err(unknown_placeholder(alts[0]));
+    }
+    for alt in &alts[1..] {
+        if alt.contains(['/', '\\']) {
+            return Err("a fallback cannot contain / or \\".into());
+        }
+        let mut rest = *alt;
+        while let Some(open) = rest.find('{') {
+            let close = find_close(rest, open).ok_or("a { has no matching }")?;
+            validate_expr(&rest[open + 1..close])?;
+            rest = &rest[close + 1..];
+        }
+        if rest.contains('}') {
+            return Err("a } has no matching {".into());
         }
     }
     Ok(())
@@ -196,6 +270,8 @@ pub struct TemplateInput<'a> {
     pub ext: &'a str,
     pub category: &'a str,
     pub modified: Option<i64>,
+    /// Name of the folder the file is in now.
+    pub parent: &'a str,
 }
 
 /// (year, month) of a Unix time in milliseconds (UTC).
@@ -245,6 +321,7 @@ fn placeholder_value(name: &str, i: &TemplateInput) -> String {
             .modified
             .map(|ms| format!("{:02}", year_month(ms).1))
             .unwrap_or_default(),
+        "parent" => i.parent.to_string(),
         _ => String::new(),
     }
 }
@@ -292,6 +369,42 @@ pub fn sanitize_component(raw: &str) -> String {
     s
 }
 
+/// Fill in text that may hold placeholders. Returns `None` if any placeholder in it is
+/// empty, so a fallback such as `{series|{author} collection}` is skipped when it would be
+/// only half filled.
+fn fill_text(text: &str, input: &TemplateInput) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let close = find_close(rest, open)?;
+        let v = eval_expr(&rest[open + 1..close], input);
+        if v.trim().is_empty() {
+            return None;
+        }
+        out.push_str(&v);
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Value of one `{...}`: the first alternative that is not empty.
+fn eval_expr(expr: &str, input: &TemplateInput) -> String {
+    let alts = split_alternatives(expr);
+    for (i, alt) in alts.iter().enumerate() {
+        let v = if i == 0 || (is_placeholder(alt) && !alt.contains('{')) {
+            placeholder_value(alt.trim(), input)
+        } else {
+            fill_text(alt, input).unwrap_or_default()
+        };
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    String::new()
+}
+
 /// Relative path for a file under a rule, including the extension.
 pub fn render_template(template: &str, input: &TemplateInput) -> PathBuf {
     let comps: Vec<&str> = template
@@ -304,10 +417,10 @@ pub fn render_template(template: &str, input: &TemplateInput) -> PathBuf {
         let mut rest = *comp;
         while let Some(open) = rest.find('{') {
             raw.push_str(&rest[..open]);
-            let Some(close) = rest[open..].find('}').map(|c| c + open) else {
+            let Some(close) = find_close(rest, open) else {
                 break;
             };
-            raw.push_str(&placeholder_value(&rest[open + 1..close], input));
+            raw.push_str(&eval_expr(&rest[open + 1..close], input));
             rest = &rest[close + 1..];
         }
         raw.push_str(rest);
@@ -333,24 +446,6 @@ pub fn render_template(template: &str, input: &TemplateInput) -> PathBuf {
 
 // ---- Planning -----------------------------------------------------------------------------
 
-/// Key used to compare paths: Windows paths are case-insensitive.
-fn path_key(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s.into_owned()
-    }
-}
-
-fn to_ms(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
-    let t = t.ok()?;
-    Some(match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_millis() as i64,
-        Err(e) => -(e.duration().as_millis() as i64),
-    })
-}
-
 /// `Title (2).epub` for n = 2.
 fn numbered(path: &Path, n: u32) -> PathBuf {
     let stem = path
@@ -362,12 +457,6 @@ fn numbered(path: &Path, n: u32) -> PathBuf {
         None => format!("{stem} ({n})"),
     };
     path.with_file_name(name)
-}
-
-struct Found {
-    path: PathBuf,
-    size: u64,
-    modified: Option<i64>,
 }
 
 const MAX_ERRORS_KEPT: usize = 50;
@@ -446,91 +535,31 @@ where
         });
 
         // ---- 1. Walk -------------------------------------------------------------------
-        let exts = normalize_extensions(&opts.extensions);
-        let mut files: Vec<Found> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        'roots: for root in &opts.roots {
-            let walker = walkdir::WalkDir::new(root)
-                .follow_links(false)
-                .max_depth(if opts.recursive { usize::MAX } else { 1 })
-                .into_iter()
-                .filter_entry(|e| {
-                    if e.depth() == 0 || !e.file_type().is_dir() {
-                        return true;
-                    }
-                    if e.file_name()
-                        .to_str()
-                        .map(is_skipped_dir_name)
-                        .unwrap_or(false)
-                    {
-                        return false;
-                    }
-                    opts.include_hidden
-                        || !e
-                            .metadata()
-                            .map(|m| is_hidden(e.path(), &m))
-                            .unwrap_or(false)
-                });
-            for entry in walker {
-                if cancel.load(Ordering::Relaxed) {
-                    plan.cancelled = true;
-                    break 'roots;
-                }
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        push_error(&mut plan, format!("Cannot read: {e}"));
-                        continue;
-                    }
-                };
-                if !entry.file_type().is_file() || !extension_matches(entry.path(), &exts) {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy();
-                if name.contains(".tidyvault-") && name.ends_with(".tmp") {
-                    continue; // our own temporary file
-                }
-                let meta = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        push_error(
-                            &mut plan,
-                            format!("Cannot read {}: {e}", entry.path().display()),
-                        );
-                        continue;
-                    }
-                };
-                if !opts.include_hidden && is_hidden(entry.path(), &meta) {
-                    continue;
-                }
-                if entry.path().to_str().is_none() {
-                    push_error(
-                        &mut plan,
-                        format!(
-                            "Skipped (invalid characters in name): {}",
-                            entry.path().display()
-                        ),
-                    );
-                    continue;
-                }
-                if !seen.insert(path_key(entry.path())) {
-                    continue;
-                }
+        let walk_opts = WalkOptions {
+            roots: &opts.roots,
+            recursive: opts.recursive,
+            extensions: &opts.extensions,
+            include_hidden: opts.include_hidden,
+        };
+        let mut walk_errors = Vec::new();
+        let (files, cancelled) = walk_files(
+            &walk_opts,
+            cancel,
+            |p| {
                 let n = found_n.fetch_add(1, Ordering::Relaxed);
                 if n.is_multiple_of(256) {
                     if let Ok(mut c) = current.try_lock() {
-                        *c = Some(entry.path().display().to_string());
+                        *c = Some(p.display().to_string());
                     }
                 }
-                files.push(Found {
-                    path: entry.into_path(),
-                    size: meta.len(),
-                    modified: to_ms(meta.modified()),
-                });
-            }
+            },
+            |e| walk_errors.push(e),
+        );
+        for e in walk_errors {
+            push_error(&mut plan, e);
         }
+        plan.cancelled = cancelled;
         plan.files_found = files.len() as u64;
-        files.sort_by_key(|f| path_key(&f.path));
 
         // ---- 2. Read file information (only for files a rule applies to) ----------------
         *phase.lock().unwrap() = Phase::Indexing;
@@ -580,6 +609,12 @@ where
                         .extension()
                         .map(|e| e.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    let parent = f
+                        .path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     let rel = render_template(
                         t,
                         &TemplateInput {
@@ -588,6 +623,7 @@ where
                             ext: &ext,
                             category: cat,
                             modified: f.modified,
+                            parent: &parent,
                         },
                     );
                     Some(opts.target_root.join(rel))
@@ -600,9 +636,21 @@ where
                     }
                 }
             }
-            let mut planned: Vec<Option<(PathBuf, bool)>> = vec![None; files.len()];
+            let mut planned: Vec<Option<(PathBuf, PlanStatus, bool)>> = vec![None; files.len()];
             for (i, to) in pending {
                 let from = &files[i].path;
+                // An identical copy already sits where this file would go: leave both alone
+                // instead of adding a numbered second copy.
+                if !claimed.contains(&path_key(&to))
+                    && path_key(&to) != path_key(from)
+                    && std::fs::metadata(&to)
+                        .map(|m| m.is_file() && m.len() == files[i].size)
+                        .unwrap_or(false)
+                    && same_contents(from, &to).unwrap_or(false)
+                {
+                    planned[i] = Some((to, PlanStatus::AlreadyThere, false));
+                    continue;
+                }
                 let same_file = |p: &Path| path_key(p) == path_key(from);
                 let taken = |p: &Path| {
                     !same_file(p)
@@ -617,7 +665,7 @@ where
                 claimed.insert(path_key(&chosen));
                 // `Title (2).mkv` organized again lands on its own name: already in place.
                 if chosen != *from {
-                    planned[i] = Some((chosen.clone(), chosen != to));
+                    planned[i] = Some((chosen.clone(), PlanStatus::Move, chosen != to));
                 }
             }
             plan.moves = files
@@ -628,8 +676,8 @@ where
                     let category = category_of(&f.path).to_string();
                     let from = f.path.to_string_lossy().into_owned();
                     let (to, status, renamed) = match p {
-                        Some((to, renamed)) => {
-                            (to.to_string_lossy().into_owned(), PlanStatus::Move, renamed)
+                        Some((to, status, renamed)) => {
+                            (to.to_string_lossy().into_owned(), status, renamed)
                         }
                         None if meta.is_some() => (from.clone(), PlanStatus::InPlace, false),
                         None => (from.clone(), PlanStatus::NoRule, false),
@@ -853,6 +901,7 @@ mod tests {
             ext,
             category: cat,
             modified: Some(1_700_000_000_000), // 2023-11-14
+            parent: "Old Folder",
         }
     }
 
@@ -897,6 +946,49 @@ mod tests {
         );
         let p = render_template("{initial}/{author}", &input(&meta, "x", "", "ebooks"));
         assert_eq!(p, PathBuf::from("F").join("Frank Herbert"));
+    }
+
+    #[test]
+    fn falls_back_to_other_values() {
+        let bare = FileMeta {
+            title: Some("Notes".into()),
+            ..Default::default()
+        };
+        let i = input(&bare, "notes", "pdf", "ebooks");
+        let r = |t: &str| render_template(t, &i);
+        assert_eq!(
+            r("{series|Standalone}/{title}"),
+            PathBuf::from("Standalone").join("Notes.pdf")
+        );
+        assert_eq!(
+            r("{series|{parent}}/{title}"),
+            PathBuf::from("Old Folder").join("Notes.pdf")
+        );
+        // A half-filled fallback is skipped.
+        assert_eq!(
+            r("{series|{author} collection|Misc}/{name}"),
+            PathBuf::from("Misc").join("notes.pdf")
+        );
+        assert_eq!(
+            r("{author|{title} by unknown}/{name}"),
+            PathBuf::from("Notes by unknown").join("notes.pdf")
+        );
+        let full = FileMeta {
+            series: Some("Saga".into()),
+            ..bare.clone()
+        };
+        assert_eq!(
+            render_template(
+                "{series|{parent}}/{title}",
+                &input(&full, "n", "pdf", "ebooks")
+            ),
+            PathBuf::from("Saga").join("Notes.pdf")
+        );
+        assert!(validate_template("{series|{parent}|Misc}/{title}").is_ok());
+        assert!(validate_template("{series|{nope}}").is_err());
+        assert!(validate_template("{series|{parent}").is_err());
+        assert!(validate_template("{series|a/b}").is_err());
+        assert!(validate_template("{Standalone|series}").is_err());
     }
 
     #[test]

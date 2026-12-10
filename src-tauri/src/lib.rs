@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
 use tidyvault_core::actions::{
-    hardlink_duplicates, recycle_duplicates, undo_batch as undo_batch_core, ActionOutcome,
-    RemoveRequest,
+    hardlink_duplicates, recycle_duplicates, recycle_similar, undo_batch as undo_batch_core,
+    ActionOutcome, RemoveRequest,
 };
 use tidyvault_core::cache::CacheStats;
 use tidyvault_core::filters::{ExtensionGroup, EXTENSION_GROUPS};
@@ -14,6 +14,7 @@ use tidyvault_core::history::HistoryBatch;
 use tidyvault_core::organize::{
     apply_moves, plan_organize as plan_organize_core, MoveRequest, OrganizeOptions, OrganizePlan,
 };
+use tidyvault_core::similar::{find_similar as find_similar_core, SimilarOptions, SimilarResult};
 use tidyvault_core::{run_scan, Cache, ScanOptions, ScanResult};
 
 struct AppState {
@@ -86,6 +87,40 @@ async fn plan_organize(
     })
     .await
     .map_err(|e| format!("Preview stopped unexpectedly: {e}"))?
+}
+
+#[tauri::command]
+async fn find_similar(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    options: SimilarOptions,
+) -> Result<SimilarResult, String> {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err("A scan is already running".into());
+    }
+    let guard = ScanGuard(state.scanning.clone());
+    state.cancel.store(false, Ordering::SeqCst);
+    let cancel = state.cancel.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        find_similar_core(&options, &cancel, |p| {
+            let _ = app.emit("similar-progress", p);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Search stopped unexpectedly: {e}"))?
+}
+
+#[tauri::command]
+async fn recycle_similar_files(
+    state: State<'_, AppState>,
+    requests: Vec<RemoveRequest>,
+) -> Result<Vec<ActionOutcome>, String> {
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || recycle_similar(&requests, &mut cache))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -222,6 +257,8 @@ pub fn run() {
             cancel_scan,
             plan_organize,
             apply_organize,
+            find_similar,
+            recycle_similar_files,
             recycle_files,
             link_files,
             list_history,

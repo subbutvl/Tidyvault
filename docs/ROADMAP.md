@@ -30,14 +30,31 @@ and logs each one in the `actions` table as kind `move`, so `undo_batch` can mov
   the source.
 - Clashes get ` (2)`, ` (3)`… A file that is already where its rule (or its numbered name) puts it
   is reported as in place, so organizing twice changes nothing.
+- Rule fallbacks (`{series|{parent}|Misc}`) and `{parent}`; files with a byte-identical copy
+  already at the target are listed as *already there* and left alone.
 - Later: move sidecar files (`.srt`, `.nfo`, covers) with the main file; MKV/MP4 container titles;
   cache metadata in a `metadata` table; remove folders emptied by an undo.
 
-## Phase 4 — similar files
+## Phase 4 — similar files (done)
 
-Suggest (never auto-act on) likely matches that are not byte-identical: the same book as PDF and
-EPUB, the same movie in 720p and 1080p. Based on normalized titles + metadata (author, duration,
-resolution), and perceptual hashes for comic pages and images later.
+Suggest (never auto-act on) likely matches that are not byte-identical. `similar::find_similar`
+walks the folders, reads titles with the same readers as Organize (`metadata.rs`), and groups by a
+normalized key per kind:
+
+- Ebooks: title key (lowercase, accents folded, brackets and format words such as `retail` or
+  `epub` dropped, leading article dropped). Files whose authors share no name word are split into
+  separate works; files without an author join the only work there is.
+- Comics: series (or title) + issue number (`012` → `12`, `Vol. 01` → `v1`).
+- Video: title key, split by year (±1); TV episodes key on the show + `S01E02` / `1x02`.
+- Audio: single-file audiobooks only (M4B/AAX, or the only audio file in its folder).
+
+Hard links of one file count as one copy. Each set has a suggested copy to keep (quality, then
+preferred format, then size). Removal uses `actions::recycle_similar`, which checks the kept copy
+still exists and is unchanged but, unlike exact duplicates, not that it has the same size.
+
+Later: perceptual hashes for comic pages and images; durations for audio and video; fuzzy title
+matching (edit distance) for typos; caching metadata in a `metadata` table so repeat searches skip
+reading files.
 
 ## Cache schema
 

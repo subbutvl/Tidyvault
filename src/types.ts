@@ -67,6 +67,7 @@ export interface RemoveRequest {
   size: number;
   modified: number | null;
   keepModified: number | null;
+  keepSize?: number | null;
 }
 
 export interface ActionOutcome {
@@ -99,7 +100,7 @@ export interface HistoryBatch {
   items: HistoryItem[];
 }
 
-export type PlanStatus = "move" | "inPlace" | "noRule";
+export type PlanStatus = "move" | "inPlace" | "noRule" | "alreadyThere";
 
 export interface FileMeta {
   title: string | null;
@@ -151,4 +152,45 @@ export interface ApplyProgress {
   done: number;
   total: number;
   currentPath: string;
+}
+
+export interface SimilarOptions {
+  roots: string[];
+  recursive: boolean;
+  categories: string[];
+  includeHidden: boolean;
+  threads: number;
+}
+
+export interface SimilarFile {
+  path: string;
+  size: number;
+  modified: number | null;
+  format: string;
+  title: string | null;
+  author: string | null;
+  year: number | null;
+  quality: string | null;
+  fromTags: boolean;
+  fileId: string | null;
+}
+
+export interface SimilarGroup {
+  id: number;
+  category: string;
+  label: string;
+  reason: string;
+  files: SimilarFile[];
+  suggestedKeep: number;
+  totalBytes: number;
+  extraBytes: number;
+}
+
+export interface SimilarResult {
+  groups: SimilarGroup[];
+  filesScanned: number;
+  cancelled: boolean;
+  elapsedMs: number;
+  errors: string[];
+  errorCount: number;
 }

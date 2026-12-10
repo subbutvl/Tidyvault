@@ -1,0 +1,246 @@
+//! End-to-end tests for Similar files.
+
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use tidyvault_core::similar::{find_similar, SimilarOptions};
+
+fn write_epub(path: &Path, title: &str, author: &str) {
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>{title}</dc:title><dc:creator>{author}</dc:creator>
+        </metadata></package>"#
+    );
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let o =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, body) in [
+        ("mimetype", "application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#,
+        ),
+        ("content.opf", opf.as_str()),
+    ] {
+        zip.start_file(name, o).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn put(dir: &Path, rel: &str, bytes: usize) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, vec![b'x'; bytes]).unwrap();
+}
+
+#[test]
+fn finds_the_same_work_in_other_formats_and_qualities() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    // Books: one EPUB with real tags, the same book named by file name in other formats.
+    write_epub(&d.join("books/a/dm.epub"), "Dune Messiah", "Frank Herbert");
+    put(d, "books/b/Frank Herbert - Dune Messiah.pdf", 300);
+    put(
+        d,
+        "books/c/Herbert, Frank - Dune Messiah (1969) [retail].mobi",
+        200,
+    );
+    // Same title, different author: a different book.
+    put(d, "books/Jane Doe - Dune Messiah.pdf", 100);
+    // A book with no twin.
+    put(d, "books/Ted Chiang - Exhalation.epub", 100);
+
+    // Movies: same film in two qualities; a different film with the same title and year far apart.
+    put(d, "movies/Arrival.2016.1080p.BluRay.x264.mkv", 900);
+    put(d, "movies/old/Arrival (2016) [720p] WEB-DL.mp4", 400);
+    put(d, "movies/Arrival.1990.DVDRip.avi", 300);
+    // Episodes of a show are not copies of each other.
+    put(d, "tv/Show.Name.S01E01.720p.mkv", 100);
+    put(d, "tv/Show.Name.S01E02.720p.mkv", 100);
+    put(d, "tv/Show Name - 1x02 - Other release.mp4", 120);
+
+    // Comics: same issue as CBR and CBZ; volume 1 is something else.
+    put(d, "comics/Saga 012 (2013) (Digital).cbr", 500);
+    put(d, "comics/x/Saga #12.cbz", 450);
+    put(d, "comics/Saga Vol. 01.cbz", 450);
+
+    // Audio: chapters of one audiobook are not matched with each other.
+    put(d, "audio/Dune/Dune - Part 01.mp3", 50);
+    put(d, "audio/Dune/Dune - Part 02.mp3", 50);
+    // The same audiobook as a single M4B in two places.
+    put(d, "audio/Frank Herbert - Children of Dune.m4b", 80);
+    put(d, "audio/copy/Frank Herbert - Children of Dune.m4b", 70);
+
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let summary: Vec<(String, Vec<String>)> = res
+        .groups
+        .iter()
+        .map(|g| {
+            let mut names: Vec<String> = g
+                .files
+                .iter()
+                .map(|f| {
+                    Path::new(&f.path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            (g.category.clone(), names)
+        })
+        .collect();
+    let find = |name: &str| {
+        res.groups
+            .iter()
+            .find(|g| g.files.iter().any(|f| f.path.ends_with(name)))
+    };
+
+    let books = find("dm.epub").expect("books matched");
+    assert_eq!(books.files.len(), 3, "{summary:?}");
+    assert_eq!(books.reason, "same title and author");
+    assert!(books.label.starts_with("Dune Messiah"));
+    // EPUB is the preferred format to keep.
+    assert!(books.files[books.suggested_keep].path.ends_with("dm.epub"));
+    assert!(find("Jane Doe - Dune Messiah.pdf").is_none(), "{summary:?}");
+    assert!(find("Exhalation.epub").is_none());
+
+    let movie = find("Arrival.2016.1080p.BluRay.x264.mkv").expect("movie matched");
+    assert_eq!(movie.files.len(), 2, "{summary:?}");
+    assert_eq!(movie.label, "Arrival (2016)");
+    let kept = &movie.files[movie.suggested_keep];
+    assert_eq!(kept.quality.as_deref(), Some("1080p BluRay"));
+    assert_eq!(movie.extra_bytes, 400);
+    assert!(find("Arrival.1990.DVDRip.avi").is_none());
+
+    let ep = find("Show Name - 1x02 - Other release.mp4").expect("episode matched");
+    assert_eq!(ep.files.len(), 2, "{summary:?}");
+    assert_eq!(ep.label, "Show Name · S1E2");
+    assert!(find("Show.Name.S01E01.720p.mkv").is_none());
+
+    let comic = find("Saga #12.cbz").expect("comic matched");
+    assert_eq!(comic.files.len(), 2, "{summary:?}");
+    assert_eq!(comic.reason, "same series and issue");
+    assert!(find("Saga Vol. 01.cbz").is_none());
+
+    assert!(find("Dune - Part 01.mp3").is_none(), "{summary:?}");
+    let audio = find("Children of Dune.m4b").expect("audiobook matched");
+    assert_eq!(audio.files.len(), 2);
+
+    assert_eq!(res.groups.len(), 5, "{summary:?}");
+    // Largest savings first.
+    assert!(res
+        .groups
+        .windows(2)
+        .all(|w| w[0].extra_bytes >= w[1].extra_bytes));
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_links_are_one_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    put(d, "a/Ted Chiang - Exhalation.epub", 100);
+    std::fs::create_dir_all(d.join("b")).unwrap();
+    std::fs::hard_link(
+        d.join("a/Ted Chiang - Exhalation.epub"),
+        d.join("b/Ted Chiang - Exhalation.epub"),
+    )
+    .unwrap();
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert!(res.groups.is_empty());
+}
+
+#[test]
+fn only_chosen_kinds_and_bad_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    put(d, "Arrival.2016.1080p.mkv", 10);
+    put(d, "x/Arrival.2016.720p.mkv", 10);
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            categories: vec!["ebooks".into()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(res.files_scanned, 0);
+    assert!(res.groups.is_empty());
+    assert!(find_similar(
+        &SimilarOptions {
+            roots: vec![d.join("missing")],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .is_err());
+}
+
+#[test]
+fn similar_removal_keeps_a_different_sized_copy() {
+    use tidyvault_core::actions::{check_removable, check_removable_similar, RemoveRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    put(d, "Dune.pdf", 300);
+    put(d, "Dune.epub", 100);
+    let req = RemoveRequest {
+        path: d.join("Dune.pdf").to_string_lossy().into(),
+        keep_path: d.join("Dune.epub").to_string_lossy().into(),
+        size: 300,
+        modified: None,
+        keep_modified: None,
+        keep_size: None,
+    };
+    assert!(
+        check_removable(&req).is_err(),
+        "exact-duplicate check wants equal sizes"
+    );
+    assert!(check_removable_similar(&req).is_ok());
+    let gone = RemoveRequest {
+        keep_path: d.join("missing.epub").to_string_lossy().into(),
+        ..req.clone()
+    };
+    assert!(check_removable_similar(&gone).is_err());
+    let same = RemoveRequest {
+        keep_path: req.path.clone(),
+        ..req.clone()
+    };
+    assert!(check_removable_similar(&same).is_err());
+    // The kept copy was swapped for a different file since the search.
+    let swapped = RemoveRequest {
+        keep_size: Some(99),
+        ..req.clone()
+    };
+    assert!(check_removable_similar(&swapped).is_err());
+    let known = RemoveRequest {
+        keep_size: Some(100),
+        ..req.clone()
+    };
+    assert!(check_removable_similar(&known).is_ok());
+    let changed = RemoveRequest { size: 299, ..req };
+    assert!(check_removable_similar(&changed).is_err());
+}

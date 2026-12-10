@@ -5,9 +5,9 @@ comics, movies), moving the extra copies to the Recycle Bin, and organizing what
 folder structure. Built with Tauri 2 (Rust) and React.
 
 **Done:** exact-duplicate detection, previews, Show in Explorer, auto-select rules, Recycle Bin
-removal (phase 1), hard-link merge and History & undo (phase 2), and **Organize**: rule-based
-move/rename with a full preview (phase 3). "Similar file" matching is planned next (see
-[docs/ROADMAP.md](docs/ROADMAP.md)).
+removal (phase 1), hard-link merge and History & undo (phase 2), **Organize**: rule-based
+move/rename with a full preview (phase 3), and **Similar files**: the same book, comic, movie or
+audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ![Results view](docs/screenshot-results.png)
 
@@ -53,6 +53,25 @@ move/rename with a full preview (phase 3). "Similar file" matching is planned ne
     byte by byte, and only then is the original removed.
   - Optionally removes the folders left empty (only inside the folders you chose).
   - Every move is logged in **History & undo**, so a whole batch can be moved back.
+  - Rules can fall back when a value is missing: `{series|Standalone}`, `{series|{parent}}`
+    (`{parent}` is the folder the file is in now). A half-filled fallback such as
+    `{series|{author} collection}` is skipped when the author is unknown.
+  - If a byte-identical copy is already where the rule puts a file, the file is left alone and
+    listed as such, instead of adding `Title (2)`. Remove the extra copy in Find duplicates.
+- **Similar files:** finds copies that are probably the same work but not byte-identical:
+  - Ebooks with the same title and author in other formats (EPUB, PDF, MOBI…). Authors written
+    either way round (`Herbert, Frank`) match; the same title by a different author does not.
+  - Comics with the same series and issue (`Saga 012 (2013).cbr` and `Saga #12.cbz`).
+  - Movies with the same title and year in other qualities (2160p / 1080p / 720p), and TV episodes
+    with the same show and `S01E02` / `1x02`.
+  - Single-file audiobooks (M4B, or the only audio file in a folder) with the same title. Chapters
+    of one audiobook are never matched with each other.
+  - It only suggests: nothing is ticked for you. Each set shows a suggested copy to keep (best
+    quality, then EPUB / CBZ / M4B, then the largest), which you can change with ★. Ticked files go
+    to the Recycle Bin after a confirmation, the kept copy must still be there and unchanged, and
+    everything can be undone from **History & undo**.
+
+![Similar files](docs/screenshot-similar.png)
 
 ## Running it on Windows
 
@@ -111,13 +130,15 @@ The app itself is `target\release\tidyvault.exe`.
 
 ```
 crates/tidyvault-core/   Rust library: walking, hashing, SQLite cache, grouping, Recycle Bin,
-                         metadata readers and organize rules (metadata.rs, organize.rs).
+                         metadata readers, organize rules and similar-file matching
+                         (metadata.rs, organize.rs, similar.rs).
                          No GUI code, fully unit-tested (`cargo test -p tidyvault-core`).
 src-tauri/               Tauri app: thin commands over the core crate.
   src/platform.rs        The only OS-specific code in the app (Explorer, default app).
 src/                     React UI (TypeScript).
   lib/selection.ts       Keep rules and selection safety logic (tested with Vitest).
   lib/organize.ts        Organize rule presets and preview helpers (tested with Vitest).
+  lib/similar.ts         Similar files keep/tick logic (tested with Vitest).
   dev/mockBackend.ts     Fake backend so the UI runs in a normal browser with `npm run dev`.
 ```
 

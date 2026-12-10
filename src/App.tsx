@@ -5,6 +5,7 @@ import { OrganizeView } from "./components/OrganizeView";
 import { PreviewPane } from "./components/PreviewPane";
 import { ProgressView } from "./components/ProgressView";
 import { Results } from "./components/Results";
+import { SimilarView } from "./components/SimilarView";
 import { DEFAULT_SETTINGS, ScanPanel, toScanOptions, type ScanSettings } from "./components/ScanPanel";
 import { formatBytes, plural } from "./lib/format";
 import {
@@ -19,7 +20,7 @@ import {
 } from "./lib/selection";
 import type { DuplicateGroup, ExtensionGroup, Progress, RemoveRequest, ScanResult } from "./types";
 
-type View = "setup" | "scanning" | "results" | "history" | "organize";
+type View = "setup" | "scanning" | "results" | "history" | "organize" | "similar";
 
 interface Confirming {
   mode: "recycle" | "link";
@@ -65,6 +66,7 @@ export default function App() {
   const [backView, setBackView] = useState<View>("setup");
   const [busy, setBusy] = useState(false);
   const [organizeOpened, setOrganizeOpened] = useState(false);
+  const [similarOpened, setSimilarOpened] = useState(false);
 
   useEffect(() => {
     api.extensionGroups().then(setExtGroups).catch((e) => setScanError(String(e)));
@@ -158,6 +160,17 @@ export default function App() {
         </h1>
         <span className="hint">Find duplicates and organize your collection</span>
         <span className="spacer" />
+        {view !== "similar" && view !== "scanning" && view !== "history" && (
+          <button
+            onClick={() => {
+              setBackView(view);
+              setSimilarOpened(true);
+              setView("similar");
+            }}
+          >
+            Similar files
+          </button>
+        )}
         {view !== "organize" && view !== "scanning" && view !== "history" && (
           <button
             onClick={() => {
@@ -183,7 +196,16 @@ export default function App() {
         <main className="main narrow wide" style={view === "organize" ? undefined : { display: "none" }}>
           <OrganizeView
             groups={extGroups}
-            onBack={() => setView(backView === "organize" ? "setup" : backView)}
+            onBack={() => setView(backView === "organize" || backView === "similar" ? "setup" : backView)}
+            onOpenHistory={openHistory}
+          />
+        </main>
+      )}
+
+      {similarOpened && (
+        <main className="main narrow wide" style={view === "similar" ? undefined : { display: "none" }}>
+          <SimilarView
+            onBack={() => setView(backView === "similar" ? "setup" : backView)}
             onOpenHistory={openHistory}
           />
         </main>

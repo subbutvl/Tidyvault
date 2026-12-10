@@ -240,6 +240,7 @@ fn recycle_refuses_unsafe_requests() {
         size,
         modified: None,
         keep_modified: None,
+        keep_size: None,
     };
     let out = recycle_duplicates(
         &[
@@ -290,6 +291,7 @@ mod merge_and_undo {
             size: fs::metadata(path).unwrap().len(),
             modified: None,
             keep_modified: None,
+            keep_size: None,
         }
     }
 
@@ -422,6 +424,7 @@ fn undo_recycle_finds_file_logged_under_another_path_spelling() {
         size: 8,
         modified: None,
         keep_modified: None,
+        keep_size: None,
     };
     assert!(recycle_duplicates(&[req], &mut cache)[0].ok);
     assert!(!a.exists());

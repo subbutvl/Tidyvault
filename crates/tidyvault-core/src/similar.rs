@@ -1,0 +1,812 @@
+//! Similar files: likely the same book, comic, movie or audiobook, but not byte-identical.
+//! For example the same book as PDF and EPUB, or the same movie in 720p and 1080p.
+//!
+//! Matching is by meaning, not by content: titles are read the same way Organize reads them
+//! (embedded information first, then the file name), normalized, and compared. Authors and
+//! years split a title into separate works when they clearly disagree. Results are only
+//! suggestions; nothing is selected or removed automatically.
+
+use crate::fileid::file_identity;
+use crate::metadata::{read_metadata, FileMeta, MetaSource};
+use crate::model::{Phase, Progress};
+use crate::organize::category_of;
+use crate::walk::{path_key, walk_files, WalkOptions};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Kinds of files that can be matched.
+pub const SIMILAR_CATEGORIES: &[&str] = &["ebooks", "comics", "video", "audio"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SimilarOptions {
+    pub roots: Vec<PathBuf>,
+    pub recursive: bool,
+    /// Which of [`SIMILAR_CATEGORIES`] to look at. Empty = all of them.
+    pub categories: Vec<String>,
+    pub include_hidden: bool,
+    /// Threads used to read file information.
+    pub threads: usize,
+}
+
+impl Default for SimilarOptions {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            recursive: true,
+            categories: Vec::new(),
+            include_hidden: false,
+            threads: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarFile {
+    pub path: String,
+    pub size: u64,
+    pub modified: Option<i64>,
+    /// Extension in upper case, e.g. `EPUB`.
+    pub format: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub year: Option<u32>,
+    /// Video quality read from the file name, e.g. `1080p BluRay`.
+    pub quality: Option<String>,
+    /// Some of the information came from inside the file rather than its name.
+    pub from_tags: bool,
+    pub file_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarGroup {
+    pub id: usize,
+    pub category: String,
+    /// What the files seem to be, e.g. `Dune Messiah · Frank Herbert`.
+    pub label: String,
+    /// Why they were matched, e.g. `same title and author`.
+    pub reason: String,
+    pub files: Vec<SimilarFile>,
+    /// Index into `files` of the copy that looks best to keep (a hint only).
+    pub suggested_keep: usize,
+    pub total_bytes: u64,
+    /// Bytes used by every file except the suggested one.
+    pub extra_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarResult {
+    pub groups: Vec<SimilarGroup>,
+    pub files_scanned: u64,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
+    pub errors: Vec<String>,
+    pub error_count: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SimilarError {
+    #[error("no folders selected")]
+    NoRoots,
+    #[error("folder not found: {0}")]
+    RootMissing(String),
+    #[error("could not start worker threads: {0}")]
+    ThreadPool(String),
+}
+
+// ---- Normalizing --------------------------------------------------------------------------
+
+/// Words that say something about the copy, not the work.
+const VIDEO_NOISE: &[&str] = &[
+    "2160p",
+    "1080p",
+    "1080i",
+    "720p",
+    "576p",
+    "480p",
+    "4k",
+    "uhd",
+    "bluray",
+    "bdrip",
+    "brrip",
+    "bdremux",
+    "remux",
+    "webrip",
+    "webdl",
+    "hdtv",
+    "dvdrip",
+    "dvdscr",
+    "hdrip",
+    "x264",
+    "x265",
+    "h264",
+    "h265",
+    "hevc",
+    "xvid",
+    "divx",
+    "10bit",
+    "hdr",
+    "hdr10",
+    "proper",
+    "repack",
+    "extended",
+    "unrated",
+    "remastered",
+    "yify",
+    "yts",
+    "rarbg",
+];
+const BOOK_NOISE: &[&str] = &[
+    "epub",
+    "pdf",
+    "mobi",
+    "azw",
+    "azw3",
+    "djvu",
+    "fb2",
+    "ebook",
+    "retail",
+    "scan",
+    "scanned",
+    "ocr",
+    "digital",
+    "converted",
+    "cbr",
+    "cbz",
+    "c2c",
+];
+const AUDIO_NOISE: &[&str] = &["unabridged", "audiobook", "mp3", "m4b", "kbps"];
+
+fn noise_for(category: &str) -> &'static [&'static str] {
+    match category {
+        "video" => VIDEO_NOISE,
+        "audio" => AUDIO_NOISE,
+        _ => BOOK_NOISE,
+    }
+}
+
+/// Lowercase and drop the most common accents, so `Café` and `Cafe` match.
+fn fold(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+        'ç' | 'č' | 'ć' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+        'ñ' | 'ń' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'š' | 'ś' => 's',
+        'ž' | 'ź' | 'ż' => 'z',
+        'ł' => 'l',
+        c => c,
+    }
+}
+
+/// Remove `(...)`, `[...]` and `{...}`, which hold years, groups and formats.
+fn strip_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Words of `s`, lowercased, accents folded, punctuation removed. `'` is dropped inside
+/// words so `Ender's` and `Enders` match.
+fn words(s: &str) -> Vec<String> {
+    let s = strip_brackets(s).replace('&', " and ");
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars().flat_map(|c| c.to_lowercase()).map(fold) {
+        if c.is_alphanumeric() {
+            cur.push(c);
+        } else if c == '\'' || c == '’' {
+            // skip
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// `s01e02`, `1x02`: an episode marker, returned as `s1e2`.
+fn episode_of(word: &str) -> Option<String> {
+    let b = word.as_bytes();
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit) && !s.is_empty() && s.len() <= 3;
+    let num = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<u32>().ok();
+    if b.first() == Some(&b's') {
+        let e = b.iter().position(|&c| c == b'e')?;
+        if digits(&b[1..e]) && digits(&b[e + 1..]) {
+            return Some(format!("s{}e{}", num(&b[1..e])?, num(&b[e + 1..])?));
+        }
+    }
+    if let Some(x) = b.iter().position(|&c| c == b'x') {
+        if x <= 2 && digits(&b[..x]) && digits(&b[x + 1..]) && b.len() - x > 2 {
+            return Some(format!("s{}e{}", num(&b[..x])?, num(&b[x + 1..])?));
+        }
+    }
+    None
+}
+
+/// Title key: `The Lord of the Rings: The Two Towers (2002)` -> `lord of the rings the two towers`.
+/// `category` picks which format words (`1080p`, `epub`, ...) are ignored.
+pub fn title_key(title: &str, category: &str) -> String {
+    let noise = noise_for(category);
+    let mut w: Vec<String> = words(title)
+        .into_iter()
+        .filter(|w| !noise.contains(&w.as_str()) && episode_of(w).is_none())
+        .collect();
+    if w.len() > 1 && matches!(w[0].as_str(), "the" | "a" | "an") {
+        w.remove(0);
+    }
+    w.join(" ")
+}
+
+/// Distinctive words of an author name (`Herbert, Frank` and `Frank Herbert` share them).
+fn author_words(author: &str) -> HashSet<String> {
+    words(author)
+        .into_iter()
+        .filter(|w| w.chars().count() >= 3 && !matches!(w.as_str(), "and" | "the"))
+        .collect()
+}
+
+/// Issue or volume number: `012` -> `12`, `Vol. 01` -> `v1`.
+fn number_key(n: &str) -> String {
+    let lower = n.to_lowercase();
+    let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
+    let num = digits.trim_start_matches('0');
+    let num = if num.is_empty() && !digits.is_empty() {
+        "0"
+    } else {
+        num
+    };
+    if lower.contains("vol") || lower.starts_with('v') {
+        format!("v{num}")
+    } else if num.is_empty() {
+        lower.trim().to_string()
+    } else {
+        num.to_string()
+    }
+}
+
+/// `1080p BluRay` from a movie's file name.
+fn video_quality(stem: &str) -> Option<String> {
+    let w = words(&stem.replace(['(', ')', '[', ']'], " "));
+    let has = |t: &str| w.iter().any(|x| x == t);
+    let res = if has("2160p") || has("4k") || has("uhd") {
+        Some("2160p")
+    } else if has("1080p") || has("1080i") {
+        Some("1080p")
+    } else if has("720p") {
+        Some("720p")
+    } else if has("576p") {
+        Some("576p")
+    } else if has("480p") {
+        Some("480p")
+    } else {
+        None
+    };
+    let src = if has("remux") || has("bdremux") {
+        Some("Remux")
+    } else if has("bluray") || (has("blu") && has("ray")) || has("bdrip") || has("brrip") {
+        Some("BluRay")
+    } else if has("webdl") || (has("web") && has("dl")) {
+        Some("WEB-DL")
+    } else if has("webrip") || has("web") {
+        Some("WEBRip")
+    } else if has("hdtv") {
+        Some("HDTV")
+    } else if has("dvdrip") || has("dvd") {
+        Some("DVD")
+    } else {
+        None
+    };
+    let parts: Vec<&str> = [res, src].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn resolution_rank(q: Option<&str>) -> u32 {
+    let q = q.unwrap_or("");
+    [
+        ("2160p", 5),
+        ("1080p", 4),
+        ("720p", 3),
+        ("576p", 2),
+        ("480p", 1),
+    ]
+    .iter()
+    .find(|(k, _)| q.contains(k))
+    .map(|(_, r)| *r)
+    .unwrap_or(0)
+}
+
+fn format_rank(category: &str, format: &str) -> u32 {
+    let order: &[&str] = match category {
+        "ebooks" => &["EPUB", "AZW3", "MOBI", "PDF"],
+        "comics" => &["CBZ", "CBR", "CB7"],
+        "audio" => &["M4B", "FLAC", "M4A", "MP3"],
+        _ => &[],
+    };
+    order
+        .iter()
+        .position(|f| *f == format)
+        .map(|p| (order.len() - p) as u32)
+        .unwrap_or(0)
+}
+
+// ---- Matching -----------------------------------------------------------------------------
+
+struct Item {
+    file: SimilarFile,
+    category: &'static str,
+    /// The work: title (plus issue number or episode).
+    key: String,
+    authors: HashSet<String>,
+}
+
+/// Split one title's files into works. Files whose authors (or, for video, years) clearly
+/// disagree are separated; files that don't say join the only work they could belong to.
+fn split_by_detail(items: Vec<Item>) -> Vec<Vec<Item>> {
+    let mut known: Vec<Vec<Item>> = Vec::new();
+    let mut unknown: Vec<Item> = Vec::new();
+    for it in items {
+        let has_detail = if it.category == "video" {
+            it.file.year.is_some()
+        } else {
+            !it.authors.is_empty()
+        };
+        if !has_detail {
+            unknown.push(it);
+            continue;
+        }
+        let fits = |c: &Vec<Item>| {
+            c.iter().any(|o| {
+                if it.category == "video" {
+                    o.file
+                        .year
+                        .zip(it.file.year)
+                        .is_some_and(|(a, b)| a.abs_diff(b) <= 1)
+                } else {
+                    !o.authors.is_disjoint(&it.authors)
+                }
+            })
+        };
+        match known.iter_mut().find(|c| fits(c)) {
+            Some(c) => c.push(it),
+            None => known.push(vec![it]),
+        }
+    }
+    if known.len() == 1 {
+        known[0].append(&mut unknown);
+    } else if !unknown.is_empty() {
+        known.push(unknown);
+    }
+    known
+}
+
+fn label_of(category: &str, f: &SimilarFile, number: Option<&str>) -> String {
+    let title = f.title.clone().unwrap_or_default();
+    match category {
+        "video" => match f.year {
+            Some(y) => format!("{title} ({y})"),
+            None => title,
+        },
+        "comics" => match number {
+            Some(n) if !n.is_empty() => format!("{title} #{n}"),
+            _ => title,
+        },
+        _ => match &f.author {
+            Some(a) => format!("{title} · {a}"),
+            None => title,
+        },
+    }
+}
+
+fn reason_of(category: &str, files: &[&Item]) -> String {
+    match category {
+        "video" => {
+            if files.iter().all(|i| i.file.year.is_some()) {
+                "same title and year".into()
+            } else {
+                "same title".into()
+            }
+        }
+        "comics" => "same series and issue".into(),
+        _ => {
+            if files.iter().all(|i| !i.authors.is_empty()) {
+                "same title and author".into()
+            } else {
+                "same title".into()
+            }
+        }
+    }
+}
+
+/// Index of the copy that looks best to keep: best quality for video, preferred format for
+/// books, comics and audio; then the largest.
+fn suggest_keep(category: &str, files: &[SimilarFile]) -> usize {
+    (0..files.len())
+        .max_by_key(|&i| {
+            let f = &files[i];
+            (
+                resolution_rank(f.quality.as_deref()),
+                format_rank(category, &f.format),
+                f.from_tags,
+                f.size,
+            )
+        })
+        .unwrap_or(0)
+}
+
+const MAX_ERRORS_KEPT: usize = 50;
+
+/// Find groups of files that are probably the same work. Reads files; changes nothing.
+pub fn find_similar<F>(
+    opts: &SimilarOptions,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<SimilarResult, SimilarError>
+where
+    F: Fn(&Progress) + Sync,
+{
+    let started = Instant::now();
+    if opts.roots.is_empty() {
+        return Err(SimilarError::NoRoots);
+    }
+    for r in &opts.roots {
+        if !r.is_dir() {
+            return Err(SimilarError::RootMissing(r.display().to_string()));
+        }
+    }
+    let cats: Vec<&'static str> = SIMILAR_CATEGORIES
+        .iter()
+        .copied()
+        .filter(|c| opts.categories.is_empty() || opts.categories.iter().any(|o| o == c))
+        .collect();
+    let extensions: Vec<String> = crate::filters::EXTENSION_GROUPS
+        .iter()
+        .filter(|g| cats.contains(&g.id))
+        .flat_map(|g| g.extensions.iter().map(|e| e.to_string()))
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.threads.clamp(1, 16))
+        .build()
+        .map_err(|e| SimilarError::ThreadPool(e.to_string()))?;
+
+    let phase = Mutex::new(Phase::Walking);
+    let found_n = AtomicU64::new(0);
+    let done_n = AtomicU64::new(0);
+    let total_n = AtomicU64::new(0);
+    let current: Mutex<Option<String>> = Mutex::new(None);
+    let finished = AtomicBool::new(false);
+    let snapshot = || Progress {
+        phase: *phase.lock().unwrap(),
+        files_found: found_n.load(Ordering::Relaxed),
+        done: done_n.load(Ordering::Relaxed),
+        total: total_n.load(Ordering::Relaxed),
+        bytes_done: 0,
+        bytes_total: 0,
+        current_path: current.lock().ok().and_then(|c| c.clone()),
+    };
+
+    let mut result = SimilarResult::default();
+    let push_error = |result: &mut SimilarResult, msg: String| {
+        result.error_count += 1;
+        if result.errors.len() < MAX_ERRORS_KEPT {
+            result.errors.push(msg);
+        }
+    };
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                on_progress(&snapshot());
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+
+        // ---- 1. Walk -------------------------------------------------------------------
+        let mut walk_errors = Vec::new();
+        let (files, cancelled) = walk_files(
+            &WalkOptions {
+                roots: &opts.roots,
+                recursive: opts.recursive,
+                extensions: &extensions,
+                include_hidden: opts.include_hidden,
+            },
+            cancel,
+            |p| {
+                let n = found_n.fetch_add(1, Ordering::Relaxed);
+                if n.is_multiple_of(256) {
+                    if let Ok(mut c) = current.try_lock() {
+                        *c = Some(p.display().to_string());
+                    }
+                }
+            },
+            |e| walk_errors.push(e),
+        );
+        for e in walk_errors {
+            push_error(&mut result, e);
+        }
+        result.files_scanned = files.len() as u64;
+        result.cancelled = cancelled;
+
+        // Audio: only whole audiobooks in one file (M4B, or the only audio file in its
+        // folder). Matching the parts of a multi-file audiobook would pair every chapter.
+        let mut audio_per_dir: HashMap<String, usize> = HashMap::new();
+        for f in &files {
+            if category_of(&f.path) == "audio" {
+                if let Some(p) = f.path.parent() {
+                    *audio_per_dir.entry(path_key(p)).or_default() += 1;
+                }
+            }
+        }
+        let wanted = |p: &Path| -> Option<&'static str> {
+            let c = category_of(p);
+            if !cats.contains(&c) {
+                return None;
+            }
+            if c == "audio" {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let alone = p
+                    .parent()
+                    .map(|d| audio_per_dir.get(&path_key(d)).copied().unwrap_or(0) == 1)
+                    .unwrap_or(false);
+                if !(ext == "m4b" || ext == "aax" || alone) {
+                    return None;
+                }
+            }
+            Some(c)
+        };
+
+        // ---- 2. Read titles ------------------------------------------------------------
+        *phase.lock().unwrap() = Phase::Indexing;
+        total_n.store(files.len() as u64, Ordering::Relaxed);
+        let items: Vec<Item> = if result.cancelled {
+            Vec::new()
+        } else {
+            pool.install(|| {
+                files
+                    .par_iter()
+                    .filter_map(|f| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let d = done_n.fetch_add(1, Ordering::Relaxed);
+                        if d.is_multiple_of(64) {
+                            if let Ok(mut c) = current.try_lock() {
+                                *c = Some(f.path.display().to_string());
+                            }
+                        }
+                        let category = wanted(&f.path)?;
+                        let meta: FileMeta = read_metadata(&f.path, category);
+                        let stem = f.path.file_stem()?.to_string_lossy().into_owned();
+                        make_item(f, category, &stem, meta)
+                    })
+                    .collect()
+            })
+        };
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+        }
+
+        // ---- 3. Group ------------------------------------------------------------------
+        if !result.cancelled {
+            *phase.lock().unwrap() = Phase::Grouping;
+            let mut by_key: BTreeMap<(&'static str, String), Vec<Item>> = BTreeMap::new();
+            for it in items {
+                by_key
+                    .entry((it.category, it.key.clone()))
+                    .or_default()
+                    .push(it);
+            }
+            for ((category, key), items) in by_key {
+                if items.len() < 2 {
+                    continue;
+                }
+                for work in split_by_detail(items) {
+                    // Hard links of one file are a single copy.
+                    let mut ids = HashSet::new();
+                    let distinct = work
+                        .iter()
+                        .filter(|i| {
+                            ids.insert(
+                                i.file
+                                    .file_id
+                                    .clone()
+                                    .unwrap_or_else(|| path_key(Path::new(&i.file.path))),
+                            )
+                        })
+                        .count();
+                    if distinct < 2 {
+                        continue;
+                    }
+                    let refs: Vec<&Item> = work.iter().collect();
+                    let reason = reason_of(category, &refs);
+                    let number = (category == "comics")
+                        .then(|| work[0].key.rsplit_once('#').map(|(_, n)| n.to_string()))
+                        .flatten();
+                    let mut files: Vec<SimilarFile> = work.into_iter().map(|i| i.file).collect();
+                    files.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
+                    let keep = suggest_keep(category, &files);
+                    let total: u64 = files.iter().map(|f| f.size).sum();
+                    let label_src = files
+                        .iter()
+                        .find(|f| f.from_tags && f.title.is_some())
+                        .unwrap_or(&files[keep]);
+                    let mut label = label_of(category, label_src, number.as_deref());
+                    if let Some((_, ep)) = key.rsplit_once("#s").filter(|_| category == "video") {
+                        label = format!("{label} · S{}", ep.to_uppercase());
+                    }
+                    result.groups.push(SimilarGroup {
+                        id: 0,
+                        category: category.to_string(),
+                        label,
+                        reason,
+                        extra_bytes: total - files[keep].size,
+                        total_bytes: total,
+                        suggested_keep: keep,
+                        files,
+                    });
+                }
+            }
+            result.groups.sort_by(|a, b| {
+                b.extra_bytes
+                    .cmp(&a.extra_bytes)
+                    .then(a.label.cmp(&b.label))
+            });
+            for (i, g) in result.groups.iter_mut().enumerate() {
+                g.id = i;
+            }
+        }
+        *phase.lock().unwrap() = Phase::Done;
+        finished.store(true, Ordering::Relaxed);
+    });
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(result)
+}
+
+fn make_item(
+    f: &crate::walk::Found,
+    category: &'static str,
+    stem: &str,
+    meta: FileMeta,
+) -> Option<Item> {
+    let format = f
+        .path
+        .extension()
+        .map(|e| e.to_string_lossy().to_uppercase())
+        .unwrap_or_default();
+    let (base, number) = match category {
+        "comics" => (
+            meta.series.clone().or_else(|| meta.title.clone()),
+            meta.number.as_deref().map(number_key),
+        ),
+        _ => (meta.title.clone(), None),
+    };
+    let mut base = base.unwrap_or_else(|| stem.to_string());
+    // TV episodes: the show is the part of the name before `S01E02`; release titles after it
+    // vary between copies.
+    let mut episode = None;
+    if category == "video" {
+        let parts: Vec<&str> = stem
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        if let Some((i, ep)) = parts
+            .iter()
+            .enumerate()
+            .find_map(|(i, w)| episode_of(&w.to_lowercase()).map(|e| (i, e)))
+        {
+            if i > 0 {
+                base = parts[..i].join(" ");
+            }
+            episode = Some(ep);
+        }
+    }
+    let mut key = title_key(&base, category);
+    // A title must say something: skip keys such as "01" or "x".
+    if key.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return None;
+    }
+    if let Some(n) = number.filter(|n| !n.is_empty()) {
+        key = format!("{key}#{n}");
+    }
+    if let Some(ep) = &episode {
+        key = format!("{key}#{ep}");
+    }
+    let authors = meta.author.as_deref().map(author_words).unwrap_or_default();
+    Some(Item {
+        file: SimilarFile {
+            path: f.path.to_string_lossy().into_owned(),
+            size: f.size,
+            modified: f.modified,
+            format,
+            title: Some(base),
+            author: meta.author.clone(),
+            year: meta.year,
+            quality: (category == "video").then(|| video_quality(stem)).flatten(),
+            from_tags: meta.source == MetaSource::Tags,
+            file_id: file_identity(&f.path),
+        },
+        category,
+        key,
+        authors,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_keys() {
+        assert_eq!(title_key("Dune: Messiah", "ebooks"), "dune messiah");
+        assert_eq!(title_key("Dune Messiah", "ebooks"), "dune messiah");
+        assert_eq!(title_key("The Martian (2015) [1080p]", "video"), "martian");
+        assert_eq!(title_key("Ender's Game", "ebooks"), "enders game");
+        assert_eq!(
+            title_key("Café & Cigarettes", "ebooks"),
+            "cafe and cigarettes"
+        );
+        assert_eq!(title_key("The", "ebooks"), "the");
+        assert_eq!(title_key("Arrival 1080p BluRay x264", "video"), "arrival");
+    }
+
+    #[test]
+    fn numbers_and_episodes() {
+        assert_eq!(number_key("012"), "12");
+        assert_eq!(number_key("12"), "12");
+        assert_eq!(number_key("Vol 01"), "v1");
+        assert_eq!(number_key("000"), "0");
+        assert_eq!(episode_of("s01e02").as_deref(), Some("s1e2"));
+        assert_eq!(episode_of("1x02").as_deref(), Some("s1e2"));
+        assert_eq!(episode_of("sea"), None);
+        assert_eq!(episode_of("1080p"), None);
+        assert_eq!(episode_of("2x"), None);
+    }
+
+    #[test]
+    fn qualities() {
+        assert_eq!(
+            video_quality("Arrival.2016.1080p.BluRay.x264").as_deref(),
+            Some("1080p BluRay")
+        );
+        assert_eq!(
+            video_quality("Arrival (2016) [720p] WEB-DL").as_deref(),
+            Some("720p WEB-DL")
+        );
+        assert_eq!(video_quality("Arrival 2016").as_deref(), None);
+        assert!(resolution_rank(Some("2160p Remux")) > resolution_rank(Some("1080p")));
+    }
+
+    #[test]
+    fn authors_overlap_in_any_order() {
+        assert!(!author_words("Herbert, Frank").is_disjoint(&author_words("Frank Herbert")));
+        // A shared surname is enough; titles still have to match.
+        assert!(!author_words("Frank Herbert").is_disjoint(&author_words("Brian Herbert")));
+        assert!(author_words("Ted Chiang").is_disjoint(&author_words("Neal Stephenson")));
+    }
+}
