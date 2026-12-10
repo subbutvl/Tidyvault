@@ -696,6 +696,9 @@ table.plan td:last-child {
 .similar .group th:nth-child(6) {
   width: 104px;
 }
+.similar .hidden-sets {
+  margin: 0 0 8px;
+}
 .similar .thumb {
   width: 56px;
   height: 42px;

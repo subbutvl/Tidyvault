@@ -2,29 +2,51 @@
 //! another size, quality or format can be found. Used for images and for comic covers (the
 //! first picture inside a CBZ).
 //!
-//! The picture is shrunk to 9×8 grey squares and each bit says whether a square is brighter
-//! than its right-hand neighbour. Copies of one picture differ in only a few bits; different
-//! pictures differ in about half of them. Rotated, mirrored or heavily cropped copies are not
-//! matched.
+//! The picture is shrunk to a 16×16 grey thumbnail, turned upright as its EXIF orientation
+//! says, then averaged into 9×8 cells; each bit says whether a cell is brighter than its
+//! right-hand neighbour. Copies of one picture differ in only a few bits; different pictures
+//! differ in about half of them. Rotated or mirrored copies are found by hashing the thumbnail
+//! turned each of the eight ways ([`Fingerprint::turned`]). Heavily cropped copies are not.
 
-use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 /// Bump when the way fingerprints are made changes, so cached ones are made again.
-pub const FINGERPRINT_VERSION: i64 = 1;
+pub const FINGERPRINT_VERSION: i64 = 2;
 
 /// Pictures bigger than this (in bytes) are not read.
 const MAX_PICTURE_BYTES: u64 = 256 << 20;
 /// Pictures wider or taller than this are not decoded.
 const MAX_SIDE: u32 = 30_000;
+/// Side of the grey thumbnail kept for each picture.
+pub const THUMB: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fingerprint {
+    /// Hash of the picture as it is shown (upright).
     pub hash: u64,
+    /// Size as shown, in pixels.
     pub width: u32,
     pub height: u32,
+    /// 16×16 grey thumbnail, upright, row by row.
+    pub thumb: [u8; THUMB * THUMB],
+}
+
+/// The eight ways a picture can be turned or flipped. Index 0 leaves it as it is; 1 and 3 are
+/// quarter turns, 2 a half turn; 4–7 are mirror images.
+pub const TURNS: usize = 8;
+
+/// Whether turn `k` swaps width and height.
+pub fn turn_swaps_sides(k: usize) -> bool {
+    matches!(k, 1 | 3 | 6 | 7)
+}
+
+impl Fingerprint {
+    /// Hash of the picture turned or flipped by `k` (see [`TURNS`]).
+    pub fn turned(&self, k: usize) -> u64 {
+        dhash(&turn(&self.thumb, k)).unwrap_or(self.hash)
+    }
 }
 
 /// Extensions whose pictures can be fingerprinted (HEIC and others are skipped).
@@ -55,13 +77,9 @@ pub fn fingerprint_file(path: &Path) -> Option<Fingerprint> {
     if size > MAX_PICTURE_BYTES {
         return None;
     }
-    let ext = ext_of(&name);
-    if ext == "jpg" || ext == "jpeg" {
-        return fingerprint_jpeg(BufReader::new(File::open(path).ok()?));
-    }
-    let mut bytes = Vec::with_capacity(size as usize);
-    File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-    fingerprint_bytes(&bytes, &ext)
+    // Read straight from the file: several pictures are read at once, so whole files are
+    // not held in memory.
+    fingerprint_from(|| File::open(path).ok().map(BufReader::new), &ext_of(&name))
 }
 
 /// Fingerprint of a comic's cover: the first picture in a CBZ, in page order.
@@ -90,9 +108,41 @@ pub fn fingerprint_cbz_cover(path: &Path) -> Option<Fingerprint> {
 
 /// Fingerprint of a picture held in memory; `ext` is its lower-case extension.
 pub fn fingerprint_bytes(bytes: &[u8], ext: &str) -> Option<Fingerprint> {
-    if ext == "jpg" || ext == "jpeg" {
-        return fingerprint_jpeg(bytes);
-    }
+    fingerprint_from(|| Some(Cursor::new(bytes)), ext)
+}
+
+/// Fingerprint of a picture read from `open()`, which is called once for the pixels and once
+/// for the EXIF orientation.
+fn fingerprint_from<R, F>(open: F, ext: &str) -> Option<Fingerprint>
+where
+    R: BufRead + Seek,
+    F: Fn() -> Option<R>,
+{
+    let (grey, w, h, full_w, full_h) = if ext == "jpg" || ext == "jpeg" {
+        decode_jpeg(open()?)?
+    } else {
+        decode_other(open()?, ext)?
+    };
+    let thumb = thumb_of(&grey, w as usize, h as usize)?;
+    let k = turn_for_orientation(open().map(exif_orientation).unwrap_or(1));
+    let thumb = turn(&thumb, k);
+    let (width, height) = if turn_swaps_sides(k) {
+        (full_h, full_w)
+    } else {
+        (full_w, full_h)
+    };
+    Some(Fingerprint {
+        hash: dhash(&thumb)?,
+        width,
+        height,
+        thumb,
+    })
+}
+
+/// Grey values, decoded size, and the picture's full size.
+type Decoded = (Vec<f32>, u32, u32, u32, u32);
+
+fn decode_other<R: BufRead + Seek>(source: R, ext: &str) -> Option<Decoded> {
     let format = match ext {
         "png" => image::ImageFormat::Png,
         "gif" => image::ImageFormat::Gif,
@@ -101,7 +151,7 @@ pub fn fingerprint_bytes(bytes: &[u8], ext: &str) -> Option<Fingerprint> {
         "tif" | "tiff" => image::ImageFormat::Tiff,
         _ => return None,
     };
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut reader = image::ImageReader::with_format(source, format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -118,16 +168,12 @@ pub fn fingerprint_bytes(bytes: &[u8], ext: &str) -> Option<Fingerprint> {
             l * a + 255.0 * (1.0 - a)
         })
         .collect();
-    from_grey(&grey, w, h).map(|hash| Fingerprint {
-        hash,
-        width: w,
-        height: h,
-    })
+    Some((grey, w, h, w, h))
 }
 
 /// JPEG: decoded at 1/8 size where possible, which is many times faster for photos.
-fn fingerprint_jpeg<R: Read>(reader: R) -> Option<Fingerprint> {
-    let mut dec = jpeg_decoder::Decoder::new(reader);
+fn decode_jpeg<R: BufRead>(source: R) -> Option<Decoded> {
+    let mut dec = jpeg_decoder::Decoder::new(source);
     dec.read_info().ok()?;
     let info = dec.info()?;
     let (w, h) = (info.width as u32, info.height as u32);
@@ -157,48 +203,110 @@ fn fingerprint_jpeg<R: Read>(reader: R) -> Option<Fingerprint> {
             })
             .collect(),
     };
-    from_grey(&grey, sw as u32, sh as u32).map(|hash| Fingerprint {
-        hash,
-        width: w,
-        height: h,
-    })
+    Some((grey, sw as u32, sh as u32, w, h))
 }
 
 fn luma(r: u8, g: u8, b: u8) -> f32 {
     0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
 }
 
-/// Difference hash of a grey picture of `w`×`h` values.
-fn from_grey(grey: &[f32], w: u32, h: u32) -> Option<u64> {
-    let (w, h) = (w as usize, h as usize);
+/// EXIF orientation (1–8), 1 when the picture doesn't say.
+fn exif_orientation<R: BufRead + Seek>(mut source: R) -> u32 {
+    exif::Reader::new()
+        .read_from_container(&mut source)
+        .ok()
+        .and_then(|e| {
+            e.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
+                .value
+                .get_uint(0)
+        })
+        .filter(|o| (1..=8).contains(o))
+        .unwrap_or(1)
+}
+
+/// The turn (see [`TURNS`]) that shows a picture stored with EXIF orientation `o` upright.
+fn turn_for_orientation(o: u32) -> usize {
+    match o {
+        2 => 4,
+        3 => 2,
+        4 => 5,
+        5 => 6,
+        6 => 1,
+        7 => 7,
+        8 => 3,
+        _ => 0,
+    }
+}
+
+/// Turn or flip a thumbnail: 0 as is, 1 quarter turn clockwise, 2 half turn, 3 quarter turn
+/// anticlockwise, 4 mirror left-right, 5 mirror top-bottom, 6 transpose, 7 anti-transpose.
+pub fn turn(t: &[u8; THUMB * THUMB], k: usize) -> [u8; THUMB * THUMB] {
+    let n = THUMB - 1;
+    let mut out = [0u8; THUMB * THUMB];
+    for y in 0..THUMB {
+        for x in 0..THUMB {
+            let (sx, sy) = match k {
+                1 => (y, n - x),
+                2 => (n - x, n - y),
+                3 => (n - y, x),
+                4 => (n - x, y),
+                5 => (x, n - y),
+                6 => (y, x),
+                7 => (n - y, n - x),
+                _ => (x, y),
+            };
+            out[y * THUMB + x] = t[sy * THUMB + sx];
+        }
+    }
+    out
+}
+
+/// Average a grey picture of `w`×`h` values into a 16×16 thumbnail. `None` for a plain
+/// picture (all one colour, or nearly), which has no shape to compare.
+fn thumb_of(grey: &[f32], w: usize, h: usize) -> Option<[u8; THUMB * THUMB]> {
     if w == 0 || h == 0 || grey.len() < w * h {
         return None;
     }
-    // Average into 9×8 cells; each cell covers a share of whole and part pixels.
+    let mut out = [0u8; THUMB * THUMB];
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for ty in 0..THUMB {
+        let y0 = ty * h / THUMB;
+        let y1 = ((ty + 1) * h / THUMB).max(y0 + 1).min(h);
+        for tx in 0..THUMB {
+            let x0 = tx * w / THUMB;
+            let x1 = ((tx + 1) * w / THUMB).max(x0 + 1).min(w);
+            let mut sum = 0f32;
+            for y in y0..y1 {
+                sum += grey[y * w + x0..y * w + x1].iter().sum::<f32>();
+            }
+            let v = sum / ((y1 - y0) * (x1 - x0)) as f32;
+            lo = lo.min(v);
+            hi = hi.max(v);
+            out[ty * THUMB + tx] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    (hi - lo >= 8.0).then_some(out)
+}
+
+/// Difference hash of a thumbnail: 9×8 cells, one bit per pair of neighbours in a row.
+fn dhash(t: &[u8; THUMB * THUMB]) -> Option<u64> {
     const CW: usize = 9;
     const CH: usize = 8;
     let mut cells = [[0f32; CW]; CH];
     for (cy, row) in cells.iter_mut().enumerate() {
-        let y0 = cy * h / CH;
-        let y1 = ((cy + 1) * h / CH).max(y0 + 1).min(h);
+        let y0 = cy * THUMB / CH;
+        let y1 = ((cy + 1) * THUMB / CH).max(y0 + 1);
         for (cx, cell) in row.iter_mut().enumerate() {
-            let x0 = cx * w / CW;
-            let x1 = ((cx + 1) * w / CW).max(x0 + 1).min(w);
-            let mut sum = 0f32;
+            let x0 = cx * THUMB / CW;
+            let x1 = ((cx + 1) * THUMB / CW).max(x0 + 1);
+            let mut sum = 0u32;
             for y in y0..y1 {
-                let line = &grey[y * w..y * w + w];
-                sum += line[x0..x1].iter().sum::<f32>();
+                for x in x0..x1 {
+                    sum += t[y * THUMB + x] as u32;
+                }
             }
-            *cell = sum / ((y1 - y0) * (x1 - x0)) as f32;
+            *cell = sum as f32 / ((y1 - y0) * (x1 - x0)) as f32;
         }
-    }
-    // A plain picture (all one colour, or nearly) has no shape to compare.
-    let (lo, hi) = cells
-        .iter()
-        .flatten()
-        .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-    if hi - lo < 8.0 {
-        return None;
     }
     let mut hash = 0u64;
     for row in &cells {
@@ -315,29 +423,41 @@ impl BkTree {
 mod tests {
     use super::*;
 
-    fn gradient(w: u32, h: u32) -> Vec<f32> {
+    fn gradient(w: usize, h: usize) -> Vec<f32> {
         (0..h)
             .flat_map(|y| {
-                (0..w).map(move |x| ((x * 7 + y * 3) % 256) as f32 + (x ^ y) as f32 % 40.0)
+                (0..w).map(move |x| {
+                    let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                    128.0 + 100.0 * (fx * 7.0).sin() * (fy * 3.0 + fx).cos()
+                })
             })
             .collect()
     }
 
     #[test]
     fn same_picture_at_other_sizes_is_close() {
-        let a = from_grey(&gradient(90, 80), 90, 80).unwrap();
-        // Same pattern at double size: every cell averages the same values.
-        let big: Vec<f32> = (0..160)
-            .flat_map(|y| (0..180).map(move |x| (x / 2, y / 2)))
-            .map(|(x, y)| gradient(90, 80)[(y * 90 + x) as usize])
-            .collect();
-        let b = from_grey(&big, 180, 160).unwrap();
-        assert!(distance(a, b) <= 2, "{}", distance(a, b));
+        let a = dhash(&thumb_of(&gradient(160, 120), 160, 120).unwrap()).unwrap();
+        let b = dhash(&thumb_of(&gradient(640, 480), 640, 480).unwrap()).unwrap();
+        assert!(distance(a, b) <= 3, "{}", distance(a, b));
     }
 
     #[test]
     fn plain_pictures_have_no_fingerprint() {
-        assert_eq!(from_grey(&vec![120.0; 100], 10, 10), None);
+        assert_eq!(thumb_of(&[120.0; 100], 10, 10), None);
+    }
+
+    #[test]
+    fn turns_undo_each_other() {
+        let t = thumb_of(&gradient(64, 64), 64, 64).unwrap();
+        assert_eq!(turn(&turn(&t, 1), 3), t);
+        assert_eq!(turn(&turn(&t, 2), 2), t);
+        for k in 4..8 {
+            assert_eq!(turn(&turn(&t, k), k), t, "turn {k}");
+        }
+        assert_ne!(turn(&t, 1), t);
+        // EXIF 6 (stored turned left) is shown with a clockwise quarter turn.
+        assert_eq!(turn_for_orientation(6), 1);
+        assert!(turn_swaps_sides(1) && !turn_swaps_sides(2));
     }
 
     #[test]

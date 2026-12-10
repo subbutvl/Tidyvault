@@ -192,8 +192,18 @@ function mockSimilar(): SimilarResult {
       sf("E:\\Downloads\\pg_upload_final.cbz", 38, 60, { title: "pg_upload_final", width: 1325, height: 2037 }),
     ], 0), visual: true, fuzzy: true },
   ];
-  return { groups, filesScanned: 18_432, cancelled: false, elapsedMs: 41_000, errors: [], errorCount: 0 };
+  return {
+    groups: groups.slice(mockDismissed),
+    filesScanned: 18_432,
+    cancelled: false,
+    elapsedMs: 41_000,
+    errors: [],
+    errorCount: 0,
+    hiddenSets: Math.min(mockDismissed, groups.length),
+  };
 }
+
+let mockDismissed = 0;
 
 export function installMockBackend() {
   mockConvertFileSrc("windows");
@@ -251,6 +261,14 @@ export function installMockBackend() {
             }
           }
           return mockSimilar();
+        }
+        case "dismiss_similar":
+          mockDismissed += 1;
+          return null;
+        case "clear_dismissed": {
+          const n = mockDismissed;
+          mockDismissed = 0;
+          return n;
         }
         case "recycle_similar_files": {
           const requests = (args as { requests: RemoveRequest[] }).requests;

@@ -77,13 +77,22 @@ at most 12; covers at most 4) and of the same shape (aspect ratio within 12 %), 
 chain. Covers are only compared for comics that no title set holds, so a file is in one set at
 most; the UI also never removes a file that is kept in another set.
 
-Later ideas: comic pages beyond the cover, CBR covers (needs a RAR reader), HEIC, rotated copies.
+Phase 8: each fingerprint keeps a 16×16 grey thumbnail (schema v6 `thumb` column,
+`FINGERPRINT_VERSION` 2). The hash is made from the thumbnail after turning it upright by the EXIF
+orientation (`kamadak-exif`), so width and height are as shown. `Fingerprint::turned(k)` hashes
+the thumbnail turned or flipped eight ways; `group_by_look` queries the BK-tree with each (sides
+swapped for quarter turns) and keeps each picture's closest match. Covers only use the upright
+hash. "Not a match" stores every pair of a set in `dismissed` (schema v7); a later set is hidden
+only if all of its pairs were dismissed, so a new copy brings it back. `forget` and `rename_path`
+keep the pairs in step.
+
+Later ideas: comic pages beyond the cover, CBR covers (needs a RAR reader), HEIC.
 
 ## Cache schema
 
 `files(path PRIMARY KEY, size, mtime, partial_hash, full_hash, seen_at, hidden)` with indexes on
 `size` and `full_hash`; `actions` (history), `metadata` (titles, authors…) and `fingerprints`
-(picture hashes, schema v5). Hashes are only trusted if size and mtime still match. Schema changes bump
+(picture hashes and thumbnails, schema v5/v6) and `dismissed` ("not a match" pairs, schema v7). Hashes are only trusted if size and mtime still match. Schema changes bump
 `PRAGMA user_version` in `cache.rs`.
 
 ## macOS later

@@ -18,7 +18,7 @@ pub type MetaRow = (String, u64, i64, String, crate::metadata::FileMeta);
 /// could not be read or is plain, so it is not looked at again until it changes.
 pub type PrintRow = (String, u64, i64, Option<crate::visual::Fingerprint>);
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 7;
 
 /// Bump when the metadata readers change, so cached results from older readers are ignored.
 pub const META_VERSION: i64 = 2;
@@ -123,6 +123,21 @@ impl Cache {
                  );",
             )?;
         }
+        if version < 6 {
+            // v6: a small grey thumbnail per picture, to find turned and mirrored copies.
+            conn.execute_batch("ALTER TABLE fingerprints ADD COLUMN thumb BLOB;")?;
+        }
+        if version < 7 {
+            // v7: sets of similar files the user said are not the same, as pairs of paths.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS dismissed (
+                    a  TEXT NOT NULL,
+                    b  TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    PRIMARY KEY (a, b)
+                 );",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -186,7 +201,7 @@ impl Cache {
     ) -> Result<std::collections::HashMap<String, Option<crate::visual::Fingerprint>>> {
         let mut out = std::collections::HashMap::new();
         let mut stmt = self.conn.prepare_cached(
-            "SELECT hash, width, height FROM fingerprints
+            "SELECT hash, width, height, thumb FROM fingerprints
              WHERE path = ?1 AND size = ?2 AND mtime = ?3 AND version = ?4",
         )?;
         for (path, size, mtime) in files {
@@ -203,16 +218,23 @@ impl Cache {
                             r.get::<_, Option<i64>>(0)?,
                             r.get::<_, Option<i64>>(1)?,
                             r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, Option<Vec<u8>>>(3)?,
                         ))
                     },
                 )
                 .optional()?;
-            if let Some((hash, w, h)) = row {
-                let print = hash.map(|hash| crate::visual::Fingerprint {
-                    hash: hash as u64,
-                    width: w.unwrap_or(0) as u32,
-                    height: h.unwrap_or(0) as u32,
-                });
+            if let Some((hash, w, h, thumb)) = row {
+                let print = match (hash, thumb.and_then(|t| t.try_into().ok())) {
+                    (Some(hash), Some(thumb)) => Some(crate::visual::Fingerprint {
+                        hash: hash as u64,
+                        width: w.unwrap_or(0) as u32,
+                        height: h.unwrap_or(0) as u32,
+                        thumb,
+                    }),
+                    (None, _) => None,
+                    // A fingerprint without its thumbnail: make it again.
+                    (Some(_), None) => continue,
+                };
                 out.insert(path.to_string(), print);
             }
         }
@@ -224,8 +246,9 @@ impl Cache {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO fingerprints (path, size, mtime, version, hash, width, height)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR REPLACE INTO fingerprints
+                   (path, size, mtime, version, hash, width, height, thumb)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for (path, size, mtime, print) in rows {
                 stmt.execute(params![
@@ -236,10 +259,52 @@ impl Cache {
                     print.map(|p| p.hash as i64),
                     print.map(|p| p.width as i64),
                     print.map(|p| p.height as i64),
+                    print.as_ref().map(|p| p.thumb.to_vec()),
                 ])?;
             }
         }
         tx.commit()
+    }
+
+    /// Remember that these files are not copies of each other (every pair of them).
+    pub fn dismiss_set(&mut self, paths: &[String], now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO dismissed (a, b, ts) VALUES (?1, ?2, ?3)",
+            )?;
+            for (i, a) in paths.iter().enumerate() {
+                for b in &paths[i + 1..] {
+                    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                    stmt.execute(params![a, b, now])?;
+                }
+            }
+        }
+        tx.commit()
+    }
+
+    /// Whether every pair of these files was said not to be copies. A set with a file the
+    /// user hasn't seen with the others yet is shown again.
+    pub fn is_dismissed_set(&self, paths: &[String]) -> Result<bool> {
+        if paths.len() < 2 {
+            return Ok(false);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM dismissed WHERE (a = ?1 AND b = ?2) OR (a = ?2 AND b = ?1)",
+        )?;
+        for (i, a) in paths.iter().enumerate() {
+            for b in &paths[i + 1..] {
+                if !stmt.exists(params![a, b])? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Forget every "not a match" choice. Returns how many pairs were forgotten.
+    pub fn clear_dismissed(&mut self) -> Result<usize> {
+        self.conn.execute("DELETE FROM dismissed", [])
     }
 
     /// Record files seen by a walk. Hashes are kept if size and mtime are unchanged,
@@ -338,7 +403,9 @@ impl Cache {
             let mut stmt = tx.prepare_cached("DELETE FROM files WHERE path = ?1")?;
             let mut meta = tx.prepare_cached("DELETE FROM metadata WHERE path = ?1")?;
             let mut prints = tx.prepare_cached("DELETE FROM fingerprints WHERE path = ?1")?;
+            let mut pairs = tx.prepare_cached("DELETE FROM dismissed WHERE a = ?1 OR b = ?1")?;
             for p in paths {
+                pairs.execute(params![p])?;
                 stmt.execute(params![p])?;
                 meta.execute(params![p])?;
                 prints.execute(params![p])?;
@@ -359,6 +426,14 @@ impl Cache {
         )?;
         self.conn.execute(
             "UPDATE OR REPLACE fingerprints SET path = ?2 WHERE path = ?1",
+            params![from, to],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE dismissed SET a = ?2 WHERE a = ?1",
+            params![from, to],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE dismissed SET b = ?2 WHERE b = ?1",
             params![from, to],
         )?;
         Ok(())
@@ -445,6 +520,7 @@ mod tests {
             hash: u64::MAX - 5,
             width: 40,
             height: 30,
+            thumb: [7; crate::visual::THUMB * crate::visual::THUMB],
         };
         c.store_fingerprints(&[("a".into(), 10, 1, Some(p)), ("b".into(), 5, 1, None)])
             .unwrap();
@@ -459,6 +535,24 @@ mod tests {
         assert_eq!(c.cached_fingerprints(&[("z", 10, 1)]).unwrap().len(), 1);
         c.forget(&["z".into()]).unwrap();
         assert!(c.cached_fingerprints(&[("z", 10, 1)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dismissed_sets() {
+        let mut c = Cache::open_in_memory().unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        c.dismiss_set(&s(&["b", "a", "c"]), 1).unwrap();
+        assert!(c.is_dismissed_set(&s(&["a", "b"])).unwrap());
+        assert!(c.is_dismissed_set(&s(&["c", "a", "b"])).unwrap());
+        // A new file joined the set: show it again.
+        assert!(!c.is_dismissed_set(&s(&["a", "b", "d"])).unwrap());
+        c.rename_path("a", "z").unwrap();
+        assert!(c.is_dismissed_set(&s(&["z", "b"])).unwrap());
+        c.forget(&["b".into()]).unwrap();
+        assert!(!c.is_dismissed_set(&s(&["z", "b"])).unwrap());
+        assert!(c.is_dismissed_set(&s(&["z", "c"])).unwrap());
+        assert_eq!(c.clear_dismissed().unwrap(), 1);
+        assert!(!c.is_dismissed_set(&s(&["z", "c"])).unwrap());
     }
 
     #[test]

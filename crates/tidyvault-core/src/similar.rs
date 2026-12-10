@@ -45,6 +45,8 @@ pub struct SimilarOptions {
     pub compare_covers: bool,
     /// How many of the 64 bits of two pictures' fingerprints may differ for them to match.
     pub picture_distance: u32,
+    /// Also match pictures that are turned or mirrored copies of each other.
+    pub match_turned: bool,
 }
 
 impl Default for SimilarOptions {
@@ -57,6 +59,7 @@ impl Default for SimilarOptions {
             threads: 2,
             compare_covers: true,
             picture_distance: 6,
+            match_turned: true,
         }
     }
 }
@@ -119,6 +122,9 @@ pub struct SimilarResult {
     pub elapsed_ms: u64,
     pub errors: Vec<String>,
     pub error_count: u64,
+    /// Sets left out because they were marked "not a match" earlier.
+    #[serde(default)]
+    pub hidden_sets: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1086,14 +1092,25 @@ where
                 ("images", images, max),
                 ("comics", comics, max.min(MAX_COVER_DISTANCE)),
             ] {
-                for members in group_by_look(list, max) {
-                    if distinct_copies(members.iter().map(|(f, _)| f)) < 2 {
+                // Covers are never stored on their side.
+                let turns = category == "images" && opts.match_turned;
+                for members in group_by_look(list, max, turns) {
+                    if distinct_copies(members.iter().map(|m| &m.file)) < 2 {
                         continue;
                     }
                     result.groups.push(look_group(category, members));
                 }
             }
 
+            // Sets the user said are not copies stay hidden.
+            if let Some(c) = cache.as_deref() {
+                let before = result.groups.len();
+                result.groups.retain(|g| {
+                    let paths: Vec<String> = g.files.iter().map(|f| f.path.clone()).collect();
+                    !c.is_dismissed_set(&paths).unwrap_or(false)
+                });
+                result.hidden_sets = (before - result.groups.len()) as u64;
+            }
             result.groups.sort_by(|a, b| {
                 b.extra_bytes
                     .cmp(&a.extra_bytes)
@@ -1148,22 +1165,32 @@ fn plain_file(f: &crate::walk::Found) -> SimilarFile {
 }
 
 /// Pictures this close in shape (width / height) can be the same picture.
-fn same_shape(a: &Fingerprint, b: &Fingerprint) -> bool {
-    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+fn same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
+    if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 {
         return true;
     }
-    let ra = a.width as f64 / a.height as f64;
-    let rb = b.width as f64 / b.height as f64;
+    let ra = a.0 as f64 / a.1 as f64;
+    let rb = b.0 as f64 / b.1 as f64;
     (ra / rb - 1.0).abs() <= 0.12
+}
+
+/// One picture in a set found by look.
+struct LookMember {
+    file: SimilarFile,
+    /// Bits that differ from the set's first picture.
+    distance: u32,
+    /// It matches the first picture only once turned or mirrored.
+    turned: bool,
 }
 
 /// Sets of pictures that look alike: each set is one picture (the first by path) and every
 /// not yet matched picture within `max` bits of it, so sets never chain into each other.
-/// Each member comes with its distance from that first picture.
+/// With `turns`, pictures that match once turned or mirrored count too.
 fn group_by_look(
     mut list: Vec<(SimilarFile, Fingerprint)>,
     max: u32,
-) -> Vec<Vec<(SimilarFile, u32)>> {
+    turns: bool,
+) -> Vec<Vec<LookMember>> {
     list.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     let tree = BkTree::new(
         &list
@@ -1179,32 +1206,53 @@ fn group_by_look(
             continue;
         }
         let seed = list[i].1;
-        let mut near: Vec<(usize, u32)> = tree
-            .within(seed.hash, max)
-            .into_iter()
-            .filter(|&(j, _)| !taken[j] && same_shape(&seed, &list[j].1))
-            .collect();
-        near.sort();
-        for &(j, _) in &near {
+        // Best match per picture: (distance, turned).
+        let mut best: BTreeMap<usize, (u32, bool)> = BTreeMap::new();
+        for k in 0..if turns { visual::TURNS } else { 1 } {
+            let hash = if k == 0 { seed.hash } else { seed.turned(k) };
+            let sides = if visual::turn_swaps_sides(k) {
+                (seed.height, seed.width)
+            } else {
+                (seed.width, seed.height)
+            };
+            for (j, d) in tree.within(hash, max) {
+                let p = &list[j].1;
+                if taken[j] || !same_shape(sides, (p.width, p.height)) {
+                    continue;
+                }
+                let e = best.entry(j).or_insert((d, k != 0));
+                if d < e.0 {
+                    *e = (d, k != 0);
+                }
+            }
+        }
+        for &j in best.keys() {
             taken[j] = true;
         }
-        if near.len() >= 2 {
-            sets.push(near);
+        if best.len() >= 2 {
+            sets.push(best);
         }
     }
     let mut slots: Vec<Option<SimilarFile>> = list.into_iter().map(|(f, _)| Some(f)).collect();
     sets.into_iter()
-        .map(|near| {
-            near.into_iter()
-                .filter_map(|(j, d)| Some((slots[j].take()?, d)))
+        .map(|best| {
+            best.into_iter()
+                .filter_map(|(j, (distance, turned))| {
+                    Some(LookMember {
+                        file: slots[j].take()?,
+                        distance,
+                        turned,
+                    })
+                })
                 .collect()
         })
         .collect()
 }
 
-fn look_group(category: &str, members: Vec<(SimilarFile, u32)>) -> SimilarGroup {
-    let furthest = members.iter().map(|(_, d)| *d).max().unwrap_or(0);
-    let mut files: Vec<SimilarFile> = members.into_iter().map(|(f, _)| f).collect();
+fn look_group(category: &str, members: Vec<LookMember>) -> SimilarGroup {
+    let furthest = members.iter().map(|m| m.distance).max().unwrap_or(0);
+    let turned = members.iter().any(|m| m.turned);
+    let mut files: Vec<SimilarFile> = members.into_iter().map(|m| m.file).collect();
     files.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
     let keep = suggest_keep(category, &files);
     let total: u64 = files.iter().map(|f| f.size).sum();
@@ -1214,6 +1262,7 @@ fn look_group(category: &str, members: Vec<(SimilarFile, u32)>) -> SimilarGroup 
     let reason = match (category, furthest) {
         ("comics", 0) => "same cover",
         ("comics", _) => "covers look alike",
+        _ if turned => "same picture, turned or mirrored",
         (_, 0) if same_size => "same picture",
         (_, 0) => "same picture, other size",
         _ => "pictures look alike",
