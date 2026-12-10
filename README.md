@@ -7,6 +7,8 @@ comics, movies) and moving the extra copies to the Recycle Bin. Built with Tauri
 and Recycle Bin removal. Hard-link merging, organize/rename rules and "similar file" matching are
 planned next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 
+![Results view](docs/screenshot-results.png)
+
 ## Features
 
 - Scan a drive, a folder, or several folders, with or without subfolders.
