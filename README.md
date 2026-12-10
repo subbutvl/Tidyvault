@@ -41,7 +41,7 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
   `Ebooks/{author}/{title}`, `Comics/{series}/{series} {number}` or
   `Movies/{title} ({year})/{title} ({year})`, one rule per file type (presets included).
   - Names come from each file's own information where it is cheap to read: EPUB title/author/date
-    and Calibre series, `ComicInfo.xml` in CBZ files, the PDF Info dictionary or XMP, and audio tags
+    and Calibre series, `ComicInfo.xml` in CBZ and CBR files, the PDF Info dictionary or XMP, and audio tags
     (MP3, M4B/M4A, FLAC, OGG…). Anything missing is guessed from the file name
     (`Arrival.2016.1080p.BluRay.mkv` → `Arrival (2016)`, `Author - Title.epub`, `Saga 012 (2013).cbr`).
   - **Preview first:** every file is listed as *now → will be*, with tick boxes, a filter, and a
@@ -86,7 +86,7 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
     how close they must be. Photos are turned upright as the camera recorded (EXIF), and turned
     or mirrored copies match too (**Also match turned or mirrored pictures**). Heavily cropped
     copies and HEIC/RAW photos are not matched.
-  - Comics (CBZ) with the same cover, even when their names say nothing (`pg_upload_final.cbz`).
+  - Comics (CBZ and CBR) with the same cover, even when their names say nothing (`pg_upload_final.cbz`).
     Only comics that no title matched are compared this way, and covers must match closely,
     since covers of one series share a layout. Turn it off with **Also compare comic covers**.
   - Picture fingerprints are kept in the cache, so searching the same folders again is fast.

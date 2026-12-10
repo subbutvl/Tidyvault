@@ -22,6 +22,17 @@ const SCHEMA_VERSION: i32 = 7;
 
 /// Bump when the metadata readers change, so cached results from older readers are ignored.
 pub const META_VERSION: i64 = 2;
+/// Version for comics alone (3: ComicInfo.xml inside CBR), so other files aren't read again.
+pub const COMIC_META_VERSION: i64 = 3;
+
+/// The metadata reader version for files of `category`.
+pub fn meta_version(category: &str) -> i64 {
+    if category == "comics" {
+        COMIC_META_VERSION
+    } else {
+        META_VERSION
+    }
+}
 
 pub struct Cache {
     pub(crate) conn: Connection,
@@ -167,7 +178,7 @@ impl Cache {
                 })
                 .optional()?;
             if let Some((s, m, c, v, json)) = row {
-                if s as u64 == *size && m == *mtime && c == *cat && v == META_VERSION {
+                if s as u64 == *size && m == *mtime && c == *cat && v == meta_version(cat) {
                     if let Ok(meta) = serde_json::from_str(&json) {
                         out.insert(path.to_string(), meta);
                     }
@@ -187,7 +198,14 @@ impl Cache {
             )?;
             for (path, size, mtime, cat, meta) in rows {
                 let json = serde_json::to_string(meta).unwrap_or_default();
-                stmt.execute(params![path, *size as i64, mtime, cat, META_VERSION, json])?;
+                stmt.execute(params![
+                    path,
+                    *size as i64,
+                    mtime,
+                    cat,
+                    meta_version(cat),
+                    json
+                ])?;
             }
         }
         tx.commit()
@@ -195,9 +213,12 @@ impl Cache {
 
     /// Fingerprints made earlier for `files` (path, size, mtime) that haven't changed since.
     /// A `None` value means the picture was looked at and had no usable fingerprint.
+    /// `version`: [`crate::visual::FINGERPRINT_VERSION`] for images,
+    /// [`crate::visual::COVER_VERSION`] for comic covers.
     pub fn cached_fingerprints(
         &self,
         files: &[(&str, u64, i64)],
+        version: i64,
     ) -> Result<std::collections::HashMap<String, Option<crate::visual::Fingerprint>>> {
         let mut out = std::collections::HashMap::new();
         let mut stmt = self.conn.prepare_cached(
@@ -206,22 +227,14 @@ impl Cache {
         )?;
         for (path, size, mtime) in files {
             let row = stmt
-                .query_row(
-                    params![
-                        path,
-                        *size as i64,
-                        mtime,
-                        crate::visual::FINGERPRINT_VERSION
-                    ],
-                    |r| {
-                        Ok((
-                            r.get::<_, Option<i64>>(0)?,
-                            r.get::<_, Option<i64>>(1)?,
-                            r.get::<_, Option<i64>>(2)?,
-                            r.get::<_, Option<Vec<u8>>>(3)?,
-                        ))
-                    },
-                )
+                .query_row(params![path, *size as i64, mtime, version], |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<Vec<u8>>>(3)?,
+                    ))
+                })
                 .optional()?;
             if let Some((hash, w, h, thumb)) = row {
                 let print = match (hash, thumb.and_then(|t| t.try_into().ok())) {
@@ -242,7 +255,7 @@ impl Cache {
     }
 
     /// Remember fingerprints: (path, size, mtime, fingerprint).
-    pub fn store_fingerprints(&mut self, rows: &[PrintRow]) -> Result<()> {
+    pub fn store_fingerprints(&mut self, rows: &[PrintRow], version: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -255,7 +268,7 @@ impl Cache {
                     path,
                     *size as i64,
                     mtime,
-                    crate::visual::FINGERPRINT_VERSION,
+                    version,
                     print.map(|p| p.hash as i64),
                     print.map(|p| p.width as i64),
                     print.map(|p| p.height as i64),
@@ -522,19 +535,31 @@ mod tests {
             height: 30,
             thumb: [7; crate::visual::THUMB * crate::visual::THUMB],
         };
-        c.store_fingerprints(&[("a".into(), 10, 1, Some(p)), ("b".into(), 5, 1, None)])
+        let v = crate::visual::FINGERPRINT_VERSION;
+        c.store_fingerprints(&[("a".into(), 10, 1, Some(p)), ("b".into(), 5, 1, None)], v)
             .unwrap();
         let got = c
-            .cached_fingerprints(&[("a", 10, 1), ("b", 5, 1), ("a2", 1, 1)])
+            .cached_fingerprints(&[("a", 10, 1), ("b", 5, 1), ("a2", 1, 1)], v)
             .unwrap();
         assert_eq!(got.get("a"), Some(&Some(p)));
         assert_eq!(got.get("b"), Some(&None));
         assert!(!got.contains_key("a2"));
-        assert!(c.cached_fingerprints(&[("a", 10, 2)]).unwrap().is_empty());
+        assert!(c
+            .cached_fingerprints(&[("a", 10, 2)], v)
+            .unwrap()
+            .is_empty());
+        // Another version (covers) doesn't see image fingerprints.
+        assert!(c
+            .cached_fingerprints(&[("a", 10, 1)], v + 1)
+            .unwrap()
+            .is_empty());
         c.rename_path("a", "z").unwrap();
-        assert_eq!(c.cached_fingerprints(&[("z", 10, 1)]).unwrap().len(), 1);
+        assert_eq!(c.cached_fingerprints(&[("z", 10, 1)], v).unwrap().len(), 1);
         c.forget(&["z".into()]).unwrap();
-        assert!(c.cached_fingerprints(&[("z", 10, 1)]).unwrap().is_empty());
+        assert!(c
+            .cached_fingerprints(&[("z", 10, 1)], v)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

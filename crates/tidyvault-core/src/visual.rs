@@ -1,6 +1,6 @@
 //! Visual fingerprints: a 64-bit "difference hash" of a picture, so the same picture saved at
 //! another size, quality or format can be found. Used for images and for comic covers (the
-//! first picture inside a CBZ).
+//! first picture inside a CBZ or CBR).
 //!
 //! The picture is shrunk to a 16×16 grey thumbnail, turned upright as its EXIF orientation
 //! says, then averaged into 9×8 cells; each bit says whether a cell is brighter than its
@@ -9,11 +9,14 @@
 //! turned each of the eight ways ([`Fingerprint::turned`]). Heavily cropped copies are not.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read, Seek};
+use std::io::{BufRead, BufReader, Cursor, Seek};
 use std::path::Path;
 
 /// Bump when the way fingerprints are made changes, so cached ones are made again.
 pub const FINGERPRINT_VERSION: i64 = 2;
+/// Version for comic covers alone (3: CBR covers, and archives named with the wrong
+/// extension), so a change to covers doesn't make every image be read again.
+pub const COVER_VERSION: i64 = 3;
 
 /// Pictures bigger than this (in bytes) are not read.
 const MAX_PICTURE_BYTES: u64 = 256 << 20;
@@ -82,12 +85,10 @@ pub fn fingerprint_file(path: &Path) -> Option<Fingerprint> {
     fingerprint_from(|| File::open(path).ok().map(BufReader::new), &ext_of(&name))
 }
 
-/// Fingerprint of a comic's cover: the first picture in a CBZ, in page order.
-pub fn fingerprint_cbz_cover(path: &Path) -> Option<Fingerprint> {
-    let mut zip = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
-    let mut names: Vec<String> = zip
-        .file_names()
-        .filter_map(|n| n.ok().map(|n| n.into_owned()))
+/// Fingerprint of a comic's cover: the first picture in a CBZ or CBR, in page order.
+pub fn fingerprint_comic_cover(path: &Path) -> Option<Fingerprint> {
+    let mut names: Vec<String> = crate::archive::entry_names(path)?
+        .into_iter()
         .filter(|n| {
             let lower = n.to_ascii_lowercase();
             is_picture_name(n)
@@ -97,12 +98,7 @@ pub fn fingerprint_cbz_cover(path: &Path) -> Option<Fingerprint> {
         .collect();
     names.sort_by(|a, b| natural_cmp(a, b));
     let first = names.first()?;
-    let entry = zip.by_name(first).ok()?;
-    if entry.size() > MAX_PICTURE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry.take(MAX_PICTURE_BYTES).read_to_end(&mut bytes).ok()?;
+    let bytes = crate::archive::read_entry(path, first, MAX_PICTURE_BYTES)?;
     fingerprint_bytes(&bytes, &ext_of(first))
 }
 

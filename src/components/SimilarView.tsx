@@ -284,7 +284,7 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
               />
               Also match turned or mirrored pictures
             </label>
-            <label className="check" title="Finds the same comic under a name that says nothing (CBZ only)">
+            <label className="check" title="Finds the same comic under a name that says nothing (CBZ and CBR)">
               <input
                 type="checkbox"
                 checked={s.compareCovers}
@@ -296,8 +296,8 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
           </div>
           <p className="hint">
             Pictures are compared by a small fingerprint of how they look, kept for next time. Photos are turned
-            upright as the camera recorded. Heavily cropped copies are not found. HEIC and RAW photos, and CBR comics,
-            are skipped.
+            upright as the camera recorded. Heavily cropped copies are not found. HEIC and RAW photos, and CB7/CBT
+            comics, are skipped.
           </p>
         </section>
 
