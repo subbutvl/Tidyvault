@@ -147,26 +147,40 @@ const TIMECODE_SCALE: u32 = 0x2A_D7B1;
 const DURATION: u32 = 0x4489;
 
 fn matroska(path: &Path) -> Option<u64> {
-    let mut f = File::open(path).ok()?;
+    let f = File::open(path).ok()?;
     let mut b = Vec::new();
-    // Segment Info sits near the start, after the EBML header and usually a SeekHead.
-    (&mut f).take(1 << 20).read_to_end(&mut b).ok()?;
+    // Segment Info sits near the start, after the EBML header and usually a SeekHead, so
+    // read a little first and only read more for files that put something big before it.
+    let mut reader = f.take(64 * 1024);
+    reader.read_to_end(&mut b).ok()?;
+    if let Some(ms) = matroska_in(&b) {
+        return Some(ms);
+    }
+    if b.len() < 64 * 1024 || b.get(..4)? != [0x1A, 0x45, 0xDF, 0xA3] {
+        return None;
+    }
+    let f = reader.into_inner();
+    f.take((1 << 20) - 64 * 1024).read_to_end(&mut b).ok()?;
+    matroska_in(&b)
+}
+
+fn matroska_in(b: &[u8]) -> Option<u64> {
     if b.get(..4)? != [0x1A, 0x45, 0xDF, 0xA3] {
         return None;
     }
-    let (_, id_len) = ebml_id(&b, 0)?;
-    let (size, size_len) = ebml_size(&b, id_len)?;
+    let (_, id_len) = ebml_id(b, 0)?;
+    let (size, size_len) = ebml_size(b, id_len)?;
     let mut pos = id_len + size_len + size? as usize;
     // Find the Segment, then look through its children for Info.
-    let (id, l) = ebml_id(&b, pos)?;
+    let (id, l) = ebml_id(b, pos)?;
     if id != SEGMENT {
         return None;
     }
-    let (_, sl) = ebml_size(&b, pos + l)?;
+    let (_, sl) = ebml_size(b, pos + l)?;
     pos += l + sl;
     while pos < b.len() {
-        let (id, l) = ebml_id(&b, pos)?;
-        let (size, sl) = ebml_size(&b, pos + l)?;
+        let (id, l) = ebml_id(b, pos)?;
+        let (size, sl) = ebml_size(b, pos + l)?;
         let body = pos + l + sl;
         if id == CLUSTER {
             return None; // media data starts; no Info before it
@@ -282,6 +296,13 @@ pub(crate) mod tests {
             media_duration_ms(&write("b.mkv", b"not a movie".to_vec())),
             None
         );
+        // A large element (e.g. attachments) before Info: found by the second, larger read.
+        let mut big = mkv_bytes(100.0);
+        let seg_children = 9 + 12;
+        let mut void = vec![0xEC, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x86, 0xA0]; // 100_000 bytes
+        void.extend(std::iter::repeat_n(0u8, 100_000));
+        big.splice(seg_children..seg_children, void);
+        assert_eq!(media_duration_ms(&write("big.mkv", big)), Some(100_000));
         assert_eq!(media_duration_ms(&write("b.mp4", vec![0; 64])), None);
         assert_eq!(media_duration_ms(&write("c.txt", mp4_bytes(5))), None);
     }

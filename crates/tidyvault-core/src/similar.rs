@@ -413,16 +413,67 @@ fn split_by_detail(items: Vec<Item>) -> Vec<Vec<Item>> {
 /// Words that must match exactly: numbers and roman numerals tell sequels and volumes apart
 /// (`Saw II` / `Saw III`), so a one-letter difference there is never a typo.
 fn numbering(title: &str) -> Vec<String> {
-    const ROMAN: &[&str] = &[
-        "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii",
-    ];
     let mut n: Vec<String> = title
         .split(' ')
-        .filter(|w| w.chars().all(|c| c.is_ascii_digit()) || ROMAN.contains(w))
+        .filter(|w| w.chars().all(|c| c.is_ascii_digit()) || is_roman(w))
         .map(|w| w.trim_start_matches('0').to_string())
         .collect();
     n.sort();
     n
+}
+
+/// A roman numeral written the standard way (`xiii`, `xl`, `mcmlxxxiv`).
+fn is_roman(w: &str) -> bool {
+    const TABLE: &[(u32, &str)] = &[
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let value = |c: char| match c {
+        'i' => 1,
+        'v' => 5,
+        'x' => 10,
+        'l' => 50,
+        'c' => 100,
+        'd' => 500,
+        'm' => 1000,
+        _ => 0,
+    };
+    if w.is_empty() || w.len() > 15 || !w.chars().all(|c| value(c) > 0) {
+        return false;
+    }
+    let vals: Vec<i64> = w.chars().map(value).collect();
+    let mut n: i64 = 0;
+    for (i, v) in vals.iter().enumerate() {
+        if vals.get(i + 1).is_some_and(|next| next > v) {
+            n -= v;
+        } else {
+            n += v;
+        }
+    }
+    if !(1..=3999).contains(&n) {
+        return false;
+    }
+    // Write it back the standard way; only an exact match counts (rules out "iiii", "vx").
+    let mut rest = n as u32;
+    let mut out = String::new();
+    for (v, s) in TABLE {
+        while rest >= *v {
+            out.push_str(s);
+            rest -= v;
+        }
+    }
+    out == w
 }
 
 /// Edit distance (insert, delete, replace) between two short strings, stopping early once
@@ -1024,6 +1075,10 @@ mod tests {
             "girl with the dragon tatoo"
         ));
         assert!(!titles_close("saw ii", "saw iii"));
+        assert!(!titles_close("story volume xiii", "story volume xii"));
+        assert!(!titles_close("chapter xl", "chapter xli"));
+        assert!(is_roman("xiii") && is_roman("mcmlxxxiv"));
+        assert!(!is_roman("iiii") && !is_roman("vx") && !is_roman("dune"));
         assert!(!titles_close("rocky 2", "rocky 3"));
         assert!(!titles_close("dune", "june"));
         assert!(!titles_close("the hobbit", "the habit and more"));
