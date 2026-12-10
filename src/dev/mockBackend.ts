@@ -14,6 +14,8 @@ import type {
   Progress,
   RemoveRequest,
   ScanResult,
+  SimilarFile,
+  SimilarResult,
 } from "../types";
 
 const DAY = 86_400_000;
@@ -133,6 +135,51 @@ function mockPlan(opts: OrganizeOptions): OrganizePlan {
   return { moves, filesFound: moves.length, cancelled: false, elapsedMs: 2_300, errors: [], errorCount: 0 };
 }
 
+function mockSimilar(): SimilarResult {
+  const sf = (path: string, sizeMb: number, ageDays: number, extra: Partial<SimilarFile> = {}): SimilarFile => ({
+    path,
+    size: sizeMb * MB,
+    modified: now - ageDays * DAY,
+    format: path.split(".").pop()!.toUpperCase(),
+    title: null,
+    author: null,
+    year: null,
+    quality: null,
+    fromTags: false,
+    fileId: path,
+    ...extra,
+  });
+  const group = (id: number, category: string, label: string, reason: string, files: SimilarFile[], keep: number) => {
+    const total = files.reduce((n, x) => n + x.size, 0);
+    return { id, category, label, reason, files, suggestedKeep: keep, totalBytes: total, extraBytes: total - files[keep].size };
+  };
+  const groups = [
+    group(0, "video", "Arrival (2016)", "same title and year", [
+      sf("D:\\Movies\\Arrival (2016)\\Arrival.2016.2160p.UHD.BluRay.Remux.mkv", 52_000, 300, { title: "Arrival", year: 2016, quality: "2160p Remux" }),
+      sf("E:\\Old Movies\\Arrival.2016.1080p.BluRay.x264.mkv", 9_800, 900, { title: "Arrival", year: 2016, quality: "1080p BluRay" }),
+      sf("E:\\Downloads\\Arrival (2016) [720p] WEB-DL.mp4", 1_400, 1200, { title: "Arrival", year: 2016, quality: "720p WEB-DL" }),
+    ], 0),
+    group(1, "video", "Severance · S1E2", "same title", [
+      sf("D:\\TV\\Severance\\Severance.S01E02.1080p.WEB-DL.mkv", 2_100, 200, { title: "Severance", quality: "1080p WEB-DL" }),
+      sf("E:\\Downloads\\Severance 1x02 Half Loop 720p.mp4", 900, 220, { title: "Severance", quality: "720p" }),
+    ], 0),
+    group(2, "ebooks", "Dune Messiah · Frank Herbert", "same title and author", [
+      sf("D:\\Ebooks\\Frank Herbert\\Dune Messiah.epub", 0.6, 400, { title: "Dune Messiah", author: "Frank Herbert", year: 1969, fromTags: true }),
+      sf("D:\\Downloads\\Frank Herbert - Dune Messiah (1969).pdf", 14, 30, { title: "Dune Messiah", author: "Frank Herbert", year: 1969 }),
+      sf("E:\\Kindle\\Herbert, Frank - Dune Messiah.mobi", 1.1, 2000, { title: "Dune Messiah", author: "Herbert, Frank" }),
+    ], 0),
+    group(3, "comics", "Saga #12", "same series and issue", [
+      sf("D:\\Comics\\Saga\\Saga 012 (2013) (Digital).cbz", 48, 500, { title: "Saga" }),
+      sf("D:\\Downloads\\Saga #12.cbr", 41, 40, { title: "Saga" }),
+    ], 0),
+    group(4, "audio", "Children of Dune · Frank Herbert", "same title and author", [
+      sf("D:\\Audiobooks\\Frank Herbert\\Children of Dune.m4b", 610, 100, { title: "Children of Dune", author: "Frank Herbert", fromTags: true }),
+      sf("E:\\Backup\\Frank Herbert - Children of Dune.m4b", 480, 1500, { title: "Children of Dune", author: "Frank Herbert" }),
+    ], 0),
+  ];
+  return { groups, filesScanned: 18_432, cancelled: false, elapsedMs: 41_000, errors: [], errorCount: 0 };
+}
+
 export function installMockBackend() {
   mockConvertFileSrc("windows");
   mockIPC(
@@ -171,6 +218,28 @@ export function installMockBackend() {
         case "link_files": {
           const requests = (args as { requests: RemoveRequest[] }).requests;
           logBatch(cmd === "recycle_files" ? "recycle" : "hardlink", requests);
+          return requests.map((r) => ({ path: r.path, ok: true, error: null }));
+        }
+        case "find_similar": {
+          for (const phase of ["walking", "indexing", "grouping"] as const) {
+            for (let i = 1; i <= 4; i++) {
+              await emit("similar-progress", {
+                phase,
+                filesFound: 18_432,
+                done: i * 4000,
+                total: phase === "indexing" ? 18_432 : 0,
+                bytesDone: 0,
+                bytesTotal: 0,
+                currentPath: "D:\\Ebooks\\Frank Herbert\\Dune Messiah.epub",
+              } satisfies Progress);
+              await new Promise((r) => setTimeout(r, 100));
+            }
+          }
+          return mockSimilar();
+        }
+        case "recycle_similar_files": {
+          const requests = (args as { requests: RemoveRequest[] }).requests;
+          logBatch("recycle", requests);
           return requests.map((r) => ({ path: r.path, ok: true, error: null }));
         }
         case "plan_organize": {
