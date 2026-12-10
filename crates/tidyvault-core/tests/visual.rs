@@ -430,3 +430,95 @@ fn cbr_covers_and_comic_info_are_read() {
         vec!["Space Story 01.cbr", "misnamed.cbr", "upload_x.cbz"]
     );
 }
+
+fn cb7(path: &Path, pages: &[(&str, Vec<u8>)]) {
+    let mut w = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+    for (name, body) in pages {
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file(name),
+            Some(Cursor::new(body.clone())),
+        )
+        .unwrap();
+    }
+    w.finish().unwrap();
+}
+
+fn cbt(path: &Path, pages: &[(&str, Vec<u8>)]) {
+    let mut b = tar::Builder::new(std::fs::File::create(path).unwrap());
+    for (name, body) in pages {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, name, body.as_slice()).unwrap();
+    }
+    b.finish().unwrap();
+}
+
+#[test]
+fn cb7_and_cbt_covers_and_comic_info_are_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let cover = picture(300, 450, 2);
+    let page = encode(&picture(300, 450, 0), ImageFormat::Jpeg);
+    cb7(
+        &d.join("Star Run 01.cb7"),
+        &[
+            ("pages/p10.jpg", page.clone()),
+            ("pages/p1.jpg", encode(&cover, ImageFormat::Jpeg)),
+        ],
+    );
+    cbt(
+        &d.join("upload_77.cbt"),
+        &[("000.png", encode(&cover, ImageFormat::Png))],
+    );
+    // ComicInfo.xml from a CB7 matches a CBZ named that way.
+    let info = br#"<ComicInfo><Series>Night Owls</Series><Number>3</Number></ComicInfo>"#;
+    cb7(
+        &d.join("no3.cb7"),
+        &[
+            ("ComicInfo.xml", info.to_vec()),
+            ("01.jpg", encode(&picture(300, 450, 1), ImageFormat::Jpeg)),
+        ],
+    );
+    save(
+        &d.join("Night Owls 003.cbz"),
+        b"PK\x05\x06 not really a zip",
+    );
+
+    let res = find_similar(
+        &SimilarOptions {
+            roots: vec![d.to_path_buf()],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let summary: Vec<(String, Vec<String>)> = res
+        .groups
+        .iter()
+        .map(|g| {
+            let mut v: Vec<String> = g.files.iter().map(|f| name(&f.path)).collect();
+            v.sort();
+            (g.reason.clone(), v)
+        })
+        .collect();
+    assert!(
+        summary.contains(&(
+            "same series and issue".into(),
+            vec!["Night Owls 003.cbz".into(), "no3.cb7".into()]
+        )),
+        "{summary:?}"
+    );
+    assert!(
+        summary.contains(&(
+            "same cover".into(),
+            vec!["Star Run 01.cb7".into(), "upload_77.cbt".into()]
+        )) || summary.contains(&(
+            "covers look alike".into(),
+            vec!["Star Run 01.cb7".into(), "upload_77.cbt".into()]
+        )),
+        "{summary:?}"
+    );
+}

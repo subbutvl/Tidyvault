@@ -15,8 +15,8 @@ use std::path::Path;
 /// Bump when the way fingerprints are made changes, so cached ones are made again.
 pub const FINGERPRINT_VERSION: i64 = 2;
 /// Version for comic covers alone (3: CBR covers, and archives named with the wrong
-/// extension), so a change to covers doesn't make every image be read again.
-pub const COVER_VERSION: i64 = 3;
+/// extension; 4: CB7 and CBT), so a change to covers doesn't make every image be read again.
+pub const COVER_VERSION: i64 = 4;
 
 /// Pictures bigger than this (in bytes) are not read.
 const MAX_PICTURE_BYTES: u64 = 256 << 20;
@@ -85,7 +85,7 @@ pub fn fingerprint_file(path: &Path) -> Option<Fingerprint> {
     fingerprint_from(|| File::open(path).ok().map(BufReader::new), &ext_of(&name))
 }
 
-/// Fingerprint of a comic's cover: the first picture in a CBZ or CBR, in page order.
+/// Fingerprint of a comic's cover: the first picture in a comic archive, in page order.
 pub fn fingerprint_comic_cover(path: &Path) -> Option<Fingerprint> {
     let mut names: Vec<String> = crate::archive::entry_names(path)?
         .into_iter()

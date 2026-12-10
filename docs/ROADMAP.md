@@ -94,7 +94,11 @@ and `ComicInfo.xml` are read from both. Cache versions are split so only comics 
 `visual::COVER_VERSION` 3 (images stay at `FINGERPRINT_VERSION` 2). Tests build a stored RAR 4
 archive by hand, so no RAR tool is needed.
 
-Later ideas: comic pages beyond the cover, CB7 (7-Zip) covers, HEIC.
+Phase 10: CB7 (`sevenz-rust2`, pure Rust; LZMA/LZMA2, BZip2, PPMd, Deflate) and CBT (`tar`) in
+`archive.rs`, also sniffed by content (`7z\xBC\xAF\x27\x1C`, `ustar` at offset 257).
+`COMIC_META_VERSION` and `COVER_VERSION` are now 4.
+
+Later ideas: comic pages beyond the cover, HEIC (needs libheif or Windows' HEIF extension).
 
 ## Cache schema
 
