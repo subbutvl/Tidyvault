@@ -359,3 +359,33 @@ mod merge_and_undo {
         assert_eq!(fs::read(&a).unwrap(), b"restore me");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn undo_recycle_finds_file_logged_under_another_path_spelling() {
+    // Like a Windows 8.3 short name: the logged folder path is an alias of the real one.
+    use tidyvault_core::actions::undo_batch;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let d = tempfile::tempdir_in(home).unwrap();
+    let real = d.path().join("real");
+    let a = write(&real.join("a.pdf"), b"alias me");
+    write(&real.join("b.pdf"), b"alias me");
+    std::os::unix::fs::symlink(&real, d.path().join("alias")).unwrap();
+    let via_alias = d.path().join("alias/a.pdf");
+    let mut cache = Cache::open_in_memory().unwrap();
+    let req = RemoveRequest {
+        path: via_alias.to_string_lossy().into(),
+        keep_path: d.path().join("alias/b.pdf").to_string_lossy().into(),
+        size: 8,
+        modified: None,
+        keep_modified: None,
+    };
+    assert!(recycle_duplicates(&[req], Some(&mut cache))[0].ok);
+    assert!(!a.exists());
+    let batch = cache.history(1).unwrap()[0].batch_id;
+    let out = undo_batch(&mut cache, batch).unwrap();
+    assert!(out[0].ok, "{out:?}");
+    assert!(a.exists());
+}

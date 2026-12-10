@@ -193,6 +193,27 @@ fn unlink_copy(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Canonical form of an existing folder (long names, real case), falling back to the input.
+#[allow(dead_code)] // unused on platforms without automatic restore
+fn resolve_dir(dir: &Path) -> std::path::PathBuf {
+    let p = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if cfg!(windows) {
+        std::path::PathBuf::from(p.to_string_lossy().to_lowercase())
+    } else {
+        p
+    }
+}
+
+#[allow(dead_code)]
+fn name_key(name: &std::ffi::OsStr) -> String {
+    let n = name.to_string_lossy();
+    if cfg!(windows) {
+        n.to_lowercase()
+    } else {
+        n.into_owned()
+    }
+}
+
 fn undo_item(item: &HistoryItem) -> Result<(), String> {
     let path = Path::new(&item.path);
     match item.kind {
@@ -227,9 +248,16 @@ fn undo_item(item: &HistoryItem) -> Result<(), String> {
 ))]
 fn restore_from_trash(path: &Path) -> Result<(), String> {
     let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+    // Compare by resolved folder + name: the logged path may use another spelling of the same
+    // folder (8.3 short names like RUNNER~1, letter case on Windows) than the Recycle Bin keeps.
+    let want_dir = path.parent().map(resolve_dir);
+    let want_name = path.file_name().map(name_key);
     let newest = items
         .into_iter()
-        .filter(|i| i.original_path() == path)
+        .filter(|i| {
+            Some(name_key(&i.name)) == want_name
+                && Some(resolve_dir(&i.original_parent)) == want_dir
+        })
         .max_by_key(|i| i.time_deleted)
         .ok_or("not found in the Recycle Bin (it may have been emptied)")?;
     trash::os_limited::restore_all([newest]).map_err(|e| e.to_string())
