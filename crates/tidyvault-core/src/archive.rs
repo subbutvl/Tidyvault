@@ -165,3 +165,111 @@ pub fn find_entry(names: &[String], wanted: &str) -> Option<String> {
         .find(|n| n.eq_ignore_ascii_case(wanted))
         .cloned()
 }
+
+/// Read several entries in one pass over the archive (RAR, 7z and tar are read in order, so
+/// one pass is much cheaper than one `read_entry` each). Entries over `max` bytes, or not
+/// found, are left out.
+pub fn read_entries(path: &Path, names: &[String], max: u64) -> Vec<(String, Vec<u8>)> {
+    let wanted: std::collections::HashSet<&str> = names.iter().map(|n| n.as_str()).collect();
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let Some(kind) = kind_of(path) else {
+        return out;
+    };
+    match kind {
+        Kind::Zip => {
+            let Some(mut zip) = File::open(path)
+                .ok()
+                .and_then(|f| zip::ZipArchive::new(f).ok())
+            else {
+                return out;
+            };
+            for name in names {
+                let Ok(entry) = zip.by_name(name) else {
+                    continue;
+                };
+                if entry.size() > max {
+                    continue;
+                }
+                let mut bytes = Vec::with_capacity(entry.size() as usize);
+                if entry.take(max).read_to_end(&mut bytes).is_ok() {
+                    out.push((name.clone(), bytes));
+                }
+            }
+        }
+        Kind::Rar => {
+            let Ok(mut archive) = unrar::Archive::new(path).open_for_processing() else {
+                return out;
+            };
+            while out.len() < wanted.len() {
+                let Ok(Some(header)) = archive.read_header() else {
+                    break;
+                };
+                let entry = header.entry();
+                let name = rar_name(&entry.filename);
+                let next = if !entry.is_directory()
+                    && entry.unpacked_size <= max
+                    && wanted.contains(name.as_str())
+                {
+                    header.read().map(|(bytes, next)| {
+                        out.push((name, bytes));
+                        next
+                    })
+                } else {
+                    header.skip()
+                };
+                match next {
+                    Ok(a) => archive = a,
+                    Err(_) => break,
+                }
+            }
+        }
+        Kind::SevenZ => {
+            let Ok(mut reader) =
+                sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+            else {
+                return out;
+            };
+            let _ = reader.for_each_entries_with_decision(|entry, data| {
+                let name = entry.name().replace('\\', "/");
+                if !entry.is_directory() && entry.size() <= max && wanted.contains(name.as_str()) {
+                    let mut bytes = Vec::with_capacity(entry.size() as usize);
+                    data.take(max).read_to_end(&mut bytes)?;
+                    out.push((name, bytes));
+                }
+                Ok(if out.len() == wanted.len() {
+                    sevenz_rust2::EntryDecision::Stop
+                } else {
+                    sevenz_rust2::EntryDecision::Continue
+                })
+            });
+        }
+        Kind::Tar => {
+            let mut archive = tar::Archive::new(match File::open(path) {
+                Ok(f) => f,
+                Err(_) => return out,
+            });
+            let Ok(entries) = archive.entries() else {
+                return out;
+            };
+            for entry in entries {
+                let Ok(mut entry) = entry else { break };
+                let Ok(here) = entry.path().map(|p| p.to_string_lossy().replace('\\', "/")) else {
+                    continue;
+                };
+                if entry.header().entry_type().is_file()
+                    && entry.size() <= max
+                    && wanted.contains(here.as_str())
+                {
+                    let mut bytes = Vec::with_capacity(entry.size() as usize);
+                    if (&mut entry).take(max).read_to_end(&mut bytes).is_ok() {
+                        out.push((here, bytes));
+                    }
+                    if out.len() == wanted.len() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
