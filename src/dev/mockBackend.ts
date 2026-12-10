@@ -74,7 +74,7 @@ function logBatch(kind: "recycle" | "hardlink", requests: RemoveRequest[]) {
   history.unshift({
     batchId: ts,
     ts,
-    items: requests.map((r) => ({ id: nextId++, kind, path: r.path, otherPath: r.keepPath, size: r.size, undone: false })),
+    items: requests.map((r) => ({ id: nextId++, ts, kind, path: r.path, otherPath: r.keepPath, size: r.size, undone: false })),
   });
 }
 

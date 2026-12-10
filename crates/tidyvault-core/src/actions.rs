@@ -75,19 +75,42 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Run `op` on every request, then forget changed paths in the cache and log the batch.
+/// Run `op` on every request and record each change in the history right away, so every
+/// change that happened can be undone. The history must be writable before anything is touched.
 fn run_batch(
     reqs: &[RemoveRequest],
     kind: ActionKind,
-    cache: Option<&mut Cache>,
+    cache: &mut Cache,
     mut op: impl FnMut(&RemoveRequest) -> Result<bool, String>,
 ) -> Vec<ActionOutcome> {
+    let batch = now_ms();
+    if let Err(e) = cache.check_writable() {
+        let msg = format!("history is not writable, so nothing was changed: {e}");
+        return reqs
+            .iter()
+            .map(|r| ActionOutcome {
+                path: r.path.clone(),
+                ok: false,
+                error: Some(msg.clone()),
+            })
+            .collect();
+    }
     let mut outcomes = Vec::with_capacity(reqs.len());
-    let mut changed: Vec<&RemoveRequest> = Vec::new();
     for req in reqs {
-        let r = check_removable(req).and_then(|_| op(req));
+        let mut r = check_removable(req).and_then(|_| op(req));
         if let Ok(true) = r {
-            changed.push(req);
+            let entry = LogEntry {
+                kind,
+                path: &req.path,
+                other_path: Some(&req.keep_path),
+                size: req.size,
+            };
+            if let Err(e) = cache.log_actions(batch, now_ms(), &[entry]) {
+                r = Err(format!(
+                    "done, but could not be saved to History (undo by hand): {e}"
+                ));
+            }
+            let _ = cache.forget(std::slice::from_ref(&req.path));
         }
         outcomes.push(ActionOutcome {
             path: req.path.clone(),
@@ -95,28 +118,31 @@ fn run_batch(
             error: r.err(),
         });
     }
-    if let Some(c) = cache {
-        let paths: Vec<String> = changed.iter().map(|r| r.path.clone()).collect();
-        let _ = c.forget(&paths);
-        let entries: Vec<LogEntry> = changed
-            .iter()
-            .map(|r| LogEntry {
-                kind,
-                path: &r.path,
-                other_path: Some(&r.keep_path),
-                size: r.size,
-            })
-            .collect();
-        if !entries.is_empty() {
-            let ts = now_ms();
-            let _ = c.log_actions(ts, ts, &entries);
-        }
-    }
     outcomes
 }
 
+/// True if both files have exactly the same bytes (stops at the first difference).
+fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = fa.read(&mut ba)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        fb.read_exact(&mut bb[..n])?;
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 /// Send duplicates to the Recycle Bin (Trash on other platforms). Never deletes permanently.
-pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: Option<&mut Cache>) -> Vec<ActionOutcome> {
+pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<ActionOutcome> {
     run_batch(reqs, ActionKind::Recycle, cache, |req| {
         trash::delete(&req.path)
             .map(|_| true)
@@ -126,10 +152,7 @@ pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: Option<&mut Cache>) -> 
 
 /// Replace each duplicate with a hard link to its kept copy: every path keeps working, but
 /// the data is stored once. Only possible when both paths are on the same NTFS volume.
-pub fn hardlink_duplicates(
-    reqs: &[RemoveRequest],
-    cache: Option<&mut Cache>,
-) -> Vec<ActionOutcome> {
+pub fn hardlink_duplicates(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<ActionOutcome> {
     run_batch(reqs, ActionKind::Hardlink, cache, |req| {
         let (path, keep) = (Path::new(&req.path), Path::new(&req.keep_path));
         let (Some(a), Some(b)) = (file_identity(path), file_identity(keep)) else {
@@ -143,6 +166,13 @@ pub fn hardlink_duplicates(
                 "on a different drive than the kept copy; hard links only work within one drive"
                     .into(),
             );
+        }
+        // The duplicate's own data goes away, so make sure it really is identical right now
+        // (size and mtime alone can't catch an edit that kept both).
+        match same_contents(path, keep) {
+            Ok(true) => {}
+            Ok(false) => return Err("contents no longer match the kept copy; rescan first".into()),
+            Err(e) => return Err(format!("could not compare contents: {e}")),
         }
         replace_with_link(keep, path).map(|_| true)
     })
@@ -232,7 +262,7 @@ fn undo_item(item: &HistoryItem) -> Result<(), String> {
             if path.exists() {
                 return Err("a file already exists at the original location".into());
             }
-            restore_from_trash(path)
+            restore_from_trash(path, item.ts)
         }
     }
 }
@@ -246,21 +276,27 @@ fn undo_item(item: &HistoryItem) -> Result<(), String> {
         not(target_os = "android")
     )
 ))]
-fn restore_from_trash(path: &Path) -> Result<(), String> {
+fn restore_from_trash(path: &Path, recycled_at_ms: i64) -> Result<(), String> {
     let items = trash::os_limited::list().map_err(|e| e.to_string())?;
     // Compare by resolved folder + name: the logged path may use another spelling of the same
     // folder (8.3 short names like RUNNER~1, letter case on Windows) than the Recycle Bin keeps.
     let want_dir = path.parent().map(resolve_dir);
     let want_name = path.file_name().map(name_key);
-    let newest = items
+    let matches: Vec<trash::TrashItem> = items
         .into_iter()
         .filter(|i| {
             Some(name_key(&i.name)) == want_name
                 && Some(resolve_dir(&i.original_parent)) == want_dir
         })
-        .max_by_key(|i| i.time_deleted)
+        .collect();
+    // The same path may have been recycled more than once. Take the entry deleted closest to
+    // when this history item was logged (logged right after the delete).
+    let logged_s = recycled_at_ms / 1000;
+    let item = matches
+        .into_iter()
+        .min_by_key(|i| (i.time_deleted - logged_s).abs())
         .ok_or("not found in the Recycle Bin (it may have been emptied)")?;
-    trash::os_limited::restore_all([newest]).map_err(|e| e.to_string())
+    trash::os_limited::restore_all([item]).map_err(|e| e.to_string())
 }
 
 #[cfg(not(any(
@@ -272,7 +308,7 @@ fn restore_from_trash(path: &Path) -> Result<(), String> {
         not(target_os = "android")
     )
 )))]
-fn restore_from_trash(_path: &Path) -> Result<(), String> {
+fn restore_from_trash(_path: &Path, _recycled_at_ms: i64) -> Result<(), String> {
     Err(
         "restore it from the Trash by hand (automatic restore is not supported on this system)"
             .into(),

@@ -35,6 +35,8 @@ impl ActionKind {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItem {
     pub id: i64,
+    /// When this change was made (Unix epoch milliseconds).
+    pub ts: i64,
     pub kind: ActionKind,
     pub path: String,
     pub other_path: Option<String>,
@@ -111,12 +113,13 @@ impl Cache {
                 .entry(batch_id)
                 .or_insert_with(|| HistoryBatch {
                     batch_id,
-                    ts,
+                    ts: batch_id,
                     items: Vec::new(),
                 })
                 .items
                 .push(HistoryItem {
                     id,
+                    ts,
                     kind,
                     path,
                     other_path,
@@ -129,7 +132,7 @@ impl Cache {
 
     pub fn batch_items(&self, batch_id: i64) -> Result<Vec<HistoryItem>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, path, other_path, size, undone FROM actions WHERE batch_id = ?1 ORDER BY id",
+            "SELECT id, kind, path, other_path, size, undone, ts FROM actions WHERE batch_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![batch_id], |r| {
             Ok((
@@ -139,14 +142,16 @@ impl Cache {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, bool>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, path, other_path, size, undone) = row?;
+            let (id, kind, path, other_path, size, undone, ts) = row?;
             if let Some(kind) = ActionKind::parse(&kind) {
                 out.push(HistoryItem {
                     id,
+                    ts,
                     kind,
                     path,
                     other_path,
@@ -156,6 +161,11 @@ impl Cache {
             }
         }
         Ok(out)
+    }
+
+    /// Fails if the database cannot be written (read-only, locked, disk full...).
+    pub fn check_writable(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
     }
 
     pub fn mark_undone(&mut self, ids: &[i64]) -> Result<()> {

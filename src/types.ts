@@ -85,6 +85,7 @@ export type ActionKind = "recycle" | "hardlink";
 
 export interface HistoryItem {
   id: number;
+  ts: number;
   kind: ActionKind;
   path: string;
   otherPath: string | null;

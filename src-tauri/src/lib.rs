@@ -72,8 +72,8 @@ async fn recycle_files(
     state: State<'_, AppState>,
     requests: Vec<RemoveRequest>,
 ) -> Result<Vec<ActionOutcome>, String> {
-    let mut cache = state.open_cache().ok();
-    tauri::async_runtime::spawn_blocking(move || recycle_duplicates(&requests, cache.as_mut()))
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || recycle_duplicates(&requests, &mut cache))
         .await
         .map_err(|e| e.to_string())
 }
@@ -83,8 +83,8 @@ async fn link_files(
     state: State<'_, AppState>,
     requests: Vec<RemoveRequest>,
 ) -> Result<Vec<ActionOutcome>, String> {
-    let mut cache = state.open_cache().ok();
-    tauri::async_runtime::spawn_blocking(move || hardlink_duplicates(&requests, cache.as_mut()))
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || hardlink_duplicates(&requests, &mut cache))
         .await
         .map_err(|e| e.to_string())
 }

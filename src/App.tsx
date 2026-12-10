@@ -241,6 +241,7 @@ export default function App() {
                   from <strong>History &amp; undo</strong>.
                 </p>
                 <p className="hint">
+                  Each file is compared byte by byte with its kept copy first, so large files take a moment.
                   Linked paths share one file: editing it through any path changes it everywhere. Good for books and
                   movies you only read or watch.
                 </p>
