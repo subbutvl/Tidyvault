@@ -81,7 +81,7 @@ describe("buildRemoveRequests", () => {
   it("pairs each removal with a surviving copy and never removes all copies", () => {
     const reqs = buildRemoveRequests([g], new Set(["D:\\Books\\Sorted\\Dune.epub"]));
     expect(reqs).toEqual([
-      { path: "D:\\Books\\Sorted\\Dune.epub", keepPath: "D:\\Downloads\\Dune (1).epub", size: 100, modified: 300 },
+      { path: "D:\\Books\\Sorted\\Dune.epub", keepPath: "D:\\Downloads\\Dune (1).epub", size: 100, modified: 300, keepModified: 500 },
     ]);
     const all = new Set(g.files.map((f) => f.path));
     expect(buildRemoveRequests([g], all)).toEqual([]);

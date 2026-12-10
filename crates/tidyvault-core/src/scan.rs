@@ -190,6 +190,10 @@ fn scan_inner(
     counters.start_phase(Phase::Walking, 0, 0);
     let mut files: Vec<FileEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    // Parallel to `files`: found in a hidden location (only possible with include_hidden).
+    let mut hidden_flags: Vec<bool> = Vec::new();
+    // Folders below a root that are hidden or inside a hidden folder.
+    let mut hidden_dirs: HashSet<std::path::PathBuf> = HashSet::new();
     'roots: for root in &opts.roots {
         let walker = walkdir::WalkDir::new(root)
             .follow_links(false)
@@ -226,6 +230,26 @@ fn scan_inner(
                     continue;
                 }
             };
+            let in_hidden_dir = entry.depth() > 1
+                && entry
+                    .path()
+                    .parent()
+                    .map(|p| hidden_dirs.contains(p))
+                    .unwrap_or(false);
+            if entry.file_type().is_dir() {
+                // Pruned already unless include_hidden; then remember it for the cache.
+                if entry.depth() > 0
+                    && opts.include_hidden
+                    && (in_hidden_dir
+                        || entry
+                            .metadata()
+                            .map(|m| is_hidden(entry.path(), &m))
+                            .unwrap_or(false))
+                {
+                    hidden_dirs.insert(entry.path().to_path_buf());
+                }
+                continue;
+            }
             if !entry.file_type().is_file() || !extension_matches(entry.path(), &exts) {
                 continue;
             }
@@ -236,7 +260,8 @@ fn scan_inner(
                     continue;
                 }
             };
-            if !opts.include_hidden && is_hidden(entry.path(), &meta) {
+            let file_hidden = is_hidden(entry.path(), &meta);
+            if !opts.include_hidden && file_hidden {
                 continue;
             }
             let size = meta.len();
@@ -258,6 +283,7 @@ fn scan_inner(
             if files.len().is_multiple_of(256) {
                 counters.set_current(&path);
             }
+            hidden_flags.push(file_hidden || in_hidden_dir);
             files.push(FileEntry {
                 path,
                 size,
@@ -274,10 +300,12 @@ fn scan_inner(
     counters.start_phase(Phase::Indexing, files.len() as u64, 0);
     let rows: Vec<CachedFile> = files
         .iter()
-        .map(|f| CachedFile {
+        .zip(&hidden_flags)
+        .map(|(f, h)| CachedFile {
             path: f.path.clone(),
             size: f.size,
             mtime: f.modified.unwrap_or(0),
+            hidden: *h,
         })
         .collect();
     cache.upsert_seen(&rows, now_ms())?;
@@ -290,6 +318,10 @@ fn scan_inner(
         let mut gone = Vec::new();
         for c in cache.files_with_sizes(&sizes)? {
             if seen.contains(&c.path) || !extension_matches(Path::new(&c.path), &exts) {
+                continue;
+            }
+            // An earlier scan may have included hidden files; respect this scan's choice.
+            if c.hidden && !opts.include_hidden {
                 continue;
             }
             match std::fs::metadata(&c.path) {

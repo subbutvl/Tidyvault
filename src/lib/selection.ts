@@ -87,7 +87,7 @@ export function buildRemoveRequests(groups: DuplicateGroup[], marked: Marked): R
       if (!marked.has(f.path)) continue;
       // Prefer a kept copy that is a different physical file, so the data really survives.
       const keep = kept.find((k) => !f.fileId || k.fileId !== f.fileId) ?? kept[0];
-      out.push({ path: f.path, keepPath: keep.path, size: f.size, modified: f.modified });
+      out.push({ path: f.path, keepPath: keep.path, size: f.size, modified: f.modified, keepModified: keep.modified });
     }
   }
   return out;

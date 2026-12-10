@@ -239,6 +239,7 @@ fn recycle_refuses_unsafe_requests() {
         keep_path: keep.to_string_lossy().into(),
         size,
         modified: None,
+        keep_modified: None,
     };
     let out = recycle_duplicates(
         &[
@@ -250,4 +251,29 @@ fn recycle_refuses_unsafe_requests() {
     );
     assert!(out.iter().all(|o| !o.ok && o.error.is_some()), "{out:?}");
     assert!(a.exists() && b.exists());
+
+    // Kept copy rewritten with different content of the same length after the scan.
+    let mut r = req(&a, &b, 8);
+    r.keep_modified = Some(1);
+    let out = recycle_duplicates(&[r], None);
+    assert!(!out[0].ok, "{out:?}");
+    assert!(a.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn library_files_respect_hidden_filter() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("batch1/.secret/book.pdf"), b"same book");
+    write(&r.join("batch2/book.pdf"), b"same book");
+    let mut cache = Cache::open_in_memory().unwrap();
+    let mut o = opts(&r.join("batch1"));
+    o.include_hidden = true;
+    scan(&o, &mut cache);
+    // Second batch scanned without hidden files: the hidden library copy must not show up.
+    assert!(scan(&opts(&r.join("batch2")), &mut cache).groups.is_empty());
+    let mut o = opts(&r.join("batch2"));
+    o.include_hidden = true;
+    assert_eq!(scan(&o, &mut cache).groups.len(), 1);
 }

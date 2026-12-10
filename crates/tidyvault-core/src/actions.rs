@@ -15,6 +15,10 @@ pub struct RemoveRequest {
     /// Size and modified time as seen by the scan; the file is skipped if either changed.
     pub size: u64,
     pub modified: Option<i64>,
+    /// Modified time of the kept copy as seen by the scan; removal is refused if it changed,
+    /// since the kept file might no longer hold the same content.
+    #[serde(default)]
+    pub keep_modified: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +57,10 @@ pub fn check_removable(req: &RemoveRequest) -> Result<(), String> {
     }
     let keep = std::fs::metadata(&req.keep_path)
         .map_err(|_| "the copy being kept no longer exists; nothing was removed".to_string())?;
-    if !keep.is_file() || keep.len() != req.size {
+    if !keep.is_file()
+        || keep.len() != req.size
+        || (req.keep_modified.is_some() && modified_ms(&keep) != req.keep_modified)
+    {
         return Err("the copy being kept has changed; nothing was removed".into());
     }
     Ok(())

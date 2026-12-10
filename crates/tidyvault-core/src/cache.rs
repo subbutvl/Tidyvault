@@ -11,7 +11,7 @@ pub type Result<T> = rusqlite::Result<T>;
 /// (path, size, mtime, partial hash, full hash) to store after hashing.
 pub type HashRow = (String, u64, i64, Option<String>, Option<String>);
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 pub struct Cache {
     conn: Connection,
@@ -23,6 +23,8 @@ pub struct CachedFile {
     pub path: String,
     pub size: u64,
     pub mtime: i64,
+    /// The file, or a folder it was found under, is hidden/system.
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,7 +51,7 @@ impl Cache {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version < SCHEMA_VERSION {
+        if version < 1 {
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS files (
                     path         TEXT PRIMARY KEY,
@@ -62,6 +64,13 @@ impl Cache {
                  CREATE INDEX IF NOT EXISTS files_size ON files(size);
                  CREATE INDEX IF NOT EXISTS files_full_hash ON files(full_hash);",
             )?;
+        }
+        if version < 2 {
+            // v2: remember whether a file was found in a hidden location, so later batches
+            // that exclude hidden files don't pull it back in from the library.
+            conn.execute_batch("ALTER TABLE files ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         Ok(Self { conn })
@@ -73,16 +82,17 @@ impl Cache {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO files (path, size, mtime, seen_at) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO files (path, size, mtime, seen_at, hidden) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(path) DO UPDATE SET
                    partial_hash = CASE WHEN files.size = excluded.size AND files.mtime = excluded.mtime
                                        THEN files.partial_hash ELSE NULL END,
                    full_hash    = CASE WHEN files.size = excluded.size AND files.mtime = excluded.mtime
                                        THEN files.full_hash ELSE NULL END,
-                   size = excluded.size, mtime = excluded.mtime, seen_at = excluded.seen_at",
+                   size = excluded.size, mtime = excluded.mtime, seen_at = excluded.seen_at,
+                   hidden = excluded.hidden",
             )?;
             for f in files {
-                stmt.execute(params![f.path, f.size as i64, f.mtime, now])?;
+                stmt.execute(params![f.path, f.size as i64, f.mtime, now, f.hidden])?;
             }
         }
         tx.commit()
@@ -138,13 +148,14 @@ impl Cache {
         }
         let out = {
             let mut stmt = tx.prepare(
-                "SELECT f.path, f.size, f.mtime FROM files f JOIN wanted_sizes w ON f.size = w.size",
+                "SELECT f.path, f.size, f.mtime, f.hidden FROM files f JOIN wanted_sizes w ON f.size = w.size",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(CachedFile {
                     path: r.get(0)?,
                     size: r.get::<_, i64>(1)? as u64,
                     mtime: r.get(2)?,
+                    hidden: r.get(3)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>>>()?
@@ -194,6 +205,7 @@ mod tests {
             path: path.into(),
             size,
             mtime,
+            hidden: false,
         }
     }
 
