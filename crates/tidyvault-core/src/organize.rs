@@ -9,19 +9,18 @@
 use crate::actions::{now_ms, same_contents, temp_sibling, ActionOutcome};
 use crate::cache::Cache;
 use crate::fileid::{is_cross_device, rename_no_replace};
-use crate::filters::{
-    extension_matches, is_hidden, is_skipped_dir_name, normalize_extensions, EXTENSION_GROUPS,
-};
+use crate::filters::EXTENSION_GROUPS;
 use crate::history::{ActionKind, LogEntry};
 use crate::metadata::{read_metadata, FileMeta};
 use crate::model::{Phase, Progress};
+use crate::walk::{path_key, to_ms, walk_files, WalkOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Category for files whose extension is in no built-in group.
 pub const OTHER: &str = "other";
@@ -447,24 +446,6 @@ pub fn render_template(template: &str, input: &TemplateInput) -> PathBuf {
 
 // ---- Planning -----------------------------------------------------------------------------
 
-/// Key used to compare paths: Windows paths are case-insensitive.
-fn path_key(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s.into_owned()
-    }
-}
-
-fn to_ms(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
-    let t = t.ok()?;
-    Some(match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_millis() as i64,
-        Err(e) => -(e.duration().as_millis() as i64),
-    })
-}
-
 /// `Title (2).epub` for n = 2.
 fn numbered(path: &Path, n: u32) -> PathBuf {
     let stem = path
@@ -476,12 +457,6 @@ fn numbered(path: &Path, n: u32) -> PathBuf {
         None => format!("{stem} ({n})"),
     };
     path.with_file_name(name)
-}
-
-struct Found {
-    path: PathBuf,
-    size: u64,
-    modified: Option<i64>,
 }
 
 const MAX_ERRORS_KEPT: usize = 50;
@@ -560,91 +535,31 @@ where
         });
 
         // ---- 1. Walk -------------------------------------------------------------------
-        let exts = normalize_extensions(&opts.extensions);
-        let mut files: Vec<Found> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        'roots: for root in &opts.roots {
-            let walker = walkdir::WalkDir::new(root)
-                .follow_links(false)
-                .max_depth(if opts.recursive { usize::MAX } else { 1 })
-                .into_iter()
-                .filter_entry(|e| {
-                    if e.depth() == 0 || !e.file_type().is_dir() {
-                        return true;
-                    }
-                    if e.file_name()
-                        .to_str()
-                        .map(is_skipped_dir_name)
-                        .unwrap_or(false)
-                    {
-                        return false;
-                    }
-                    opts.include_hidden
-                        || !e
-                            .metadata()
-                            .map(|m| is_hidden(e.path(), &m))
-                            .unwrap_or(false)
-                });
-            for entry in walker {
-                if cancel.load(Ordering::Relaxed) {
-                    plan.cancelled = true;
-                    break 'roots;
-                }
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        push_error(&mut plan, format!("Cannot read: {e}"));
-                        continue;
-                    }
-                };
-                if !entry.file_type().is_file() || !extension_matches(entry.path(), &exts) {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy();
-                if name.contains(".tidyvault-") && name.ends_with(".tmp") {
-                    continue; // our own temporary file
-                }
-                let meta = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        push_error(
-                            &mut plan,
-                            format!("Cannot read {}: {e}", entry.path().display()),
-                        );
-                        continue;
-                    }
-                };
-                if !opts.include_hidden && is_hidden(entry.path(), &meta) {
-                    continue;
-                }
-                if entry.path().to_str().is_none() {
-                    push_error(
-                        &mut plan,
-                        format!(
-                            "Skipped (invalid characters in name): {}",
-                            entry.path().display()
-                        ),
-                    );
-                    continue;
-                }
-                if !seen.insert(path_key(entry.path())) {
-                    continue;
-                }
+        let walk_opts = WalkOptions {
+            roots: &opts.roots,
+            recursive: opts.recursive,
+            extensions: &opts.extensions,
+            include_hidden: opts.include_hidden,
+        };
+        let mut walk_errors = Vec::new();
+        let (files, cancelled) = walk_files(
+            &walk_opts,
+            cancel,
+            |p| {
                 let n = found_n.fetch_add(1, Ordering::Relaxed);
                 if n.is_multiple_of(256) {
                     if let Ok(mut c) = current.try_lock() {
-                        *c = Some(entry.path().display().to_string());
+                        *c = Some(p.display().to_string());
                     }
                 }
-                files.push(Found {
-                    path: entry.into_path(),
-                    size: meta.len(),
-                    modified: to_ms(meta.modified()),
-                });
-            }
+            },
+            |e| walk_errors.push(e),
+        );
+        for e in walk_errors {
+            push_error(&mut plan, e);
         }
+        plan.cancelled = cancelled;
         plan.files_found = files.len() as u64;
-        files.sort_by_key(|f| path_key(&f.path));
 
         // ---- 2. Read file information (only for files a rule applies to) ----------------
         *phase.lock().unwrap() = Phase::Indexing;

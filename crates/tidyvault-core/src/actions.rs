@@ -41,6 +41,16 @@ fn modified_ms(m: &std::fs::Metadata) -> Option<i64> {
 
 /// Safety checks done right before touching a file.
 pub fn check_removable(req: &RemoveRequest) -> Result<(), String> {
+    check_removable_inner(req, true)
+}
+
+/// Like [`check_removable`], but for a similar file (another format or quality): the kept
+/// copy must still be there and unchanged, but it need not be the same size.
+pub fn check_removable_similar(req: &RemoveRequest) -> Result<(), String> {
+    check_removable_inner(req, false)
+}
+
+fn check_removable_inner(req: &RemoveRequest, same_size: bool) -> Result<(), String> {
     if Path::new(&req.path) == Path::new(&req.keep_path) {
         return Err("the file to remove is the same as the file to keep".into());
     }
@@ -60,7 +70,7 @@ pub fn check_removable(req: &RemoveRequest) -> Result<(), String> {
     let keep = std::fs::metadata(&req.keep_path)
         .map_err(|_| "the copy being kept no longer exists; nothing was removed".to_string())?;
     if !keep.is_file()
-        || keep.len() != req.size
+        || (same_size && keep.len() != req.size)
         || (req.keep_modified.is_some() && modified_ms(&keep) != req.keep_modified)
     {
         return Err("the copy being kept has changed; nothing was removed".into());
@@ -81,6 +91,7 @@ fn run_batch(
     reqs: &[RemoveRequest],
     kind: ActionKind,
     cache: &mut Cache,
+    check: fn(&RemoveRequest) -> Result<(), String>,
     mut op: impl FnMut(&RemoveRequest) -> Result<bool, String>,
 ) -> Vec<ActionOutcome> {
     let batch = now_ms();
@@ -97,7 +108,7 @@ fn run_batch(
     }
     let mut outcomes = Vec::with_capacity(reqs.len());
     for req in reqs {
-        let mut r = check_removable(req).and_then(|_| op(req));
+        let mut r = check(req).and_then(|_| op(req));
         if let Ok(true) = r {
             let entry = LogEntry {
                 kind,
@@ -143,17 +154,33 @@ pub(crate) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
 
 /// Send duplicates to the Recycle Bin (Trash on other platforms). Never deletes permanently.
 pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<ActionOutcome> {
-    run_batch(reqs, ActionKind::Recycle, cache, |req| {
+    run_batch(reqs, ActionKind::Recycle, cache, check_removable, |req| {
         trash::delete(&req.path)
             .map(|_| true)
             .map_err(|e| e.to_string())
     })
 }
 
+/// Send files that Similar files matched to the Recycle Bin, keeping `keep_path` (another
+/// format or quality of the same work). Logged like any recycle, so it can be undone.
+pub fn recycle_similar(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<ActionOutcome> {
+    run_batch(
+        reqs,
+        ActionKind::Recycle,
+        cache,
+        check_removable_similar,
+        |req| {
+            trash::delete(&req.path)
+                .map(|_| true)
+                .map_err(|e| e.to_string())
+        },
+    )
+}
+
 /// Replace each duplicate with a hard link to its kept copy: every path keeps working, but
 /// the data is stored once. Only possible when both paths are on the same NTFS volume.
 pub fn hardlink_duplicates(reqs: &[RemoveRequest], cache: &mut Cache) -> Vec<ActionOutcome> {
-    run_batch(reqs, ActionKind::Hardlink, cache, |req| {
+    run_batch(reqs, ActionKind::Hardlink, cache, check_removable, |req| {
         let (path, keep) = (Path::new(&req.path), Path::new(&req.keep_path));
         let (Some(a), Some(b)) = (file_identity(path), file_identity(keep)) else {
             return Err("cannot read file identity".into());
