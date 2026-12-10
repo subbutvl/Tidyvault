@@ -13,6 +13,8 @@ pub enum ActionKind {
     Recycle,
     /// `path` was replaced by a hard link to `other_path`.
     Hardlink,
+    /// `path` was moved/renamed to `other_path` (organize).
+    Move,
 }
 
 impl ActionKind {
@@ -20,12 +22,14 @@ impl ActionKind {
         match self {
             ActionKind::Recycle => "recycle",
             ActionKind::Hardlink => "hardlink",
+            ActionKind::Move => "move",
         }
     }
     fn parse(s: &str) -> Option<Self> {
         match s {
             "recycle" => Some(ActionKind::Recycle),
             "hardlink" => Some(ActionKind::Hardlink),
+            "move" => Some(ActionKind::Move),
             _ => None,
         }
     }

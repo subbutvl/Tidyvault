@@ -7,7 +7,9 @@ pub mod fileid;
 pub mod filters;
 pub mod hash;
 pub mod history;
+pub mod metadata;
 pub mod model;
+pub mod organize;
 pub mod scan;
 
 pub use cache::Cache;

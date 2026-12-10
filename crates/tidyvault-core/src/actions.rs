@@ -68,7 +68,7 @@ pub fn check_removable(req: &RemoveRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -257,6 +257,13 @@ fn undo_item(item: &HistoryItem) -> Result<(), String> {
                 (Some(_), Some(_)) => Ok(()), // already separate copies
                 _ => Err("the file or its kept copy no longer exists".into()),
             }
+        }
+        ActionKind::Move => {
+            let to = item
+                .other_path
+                .as_deref()
+                .ok_or("history entry has no destination")?;
+            crate::organize::undo_move(&item.path, to)
         }
         ActionKind::Recycle => {
             if path.exists() {

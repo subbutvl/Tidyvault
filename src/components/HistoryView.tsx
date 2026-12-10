@@ -4,7 +4,11 @@ import { api } from "../api";
 import { formatBytes, formatDate, plural } from "../lib/format";
 import type { HistoryBatch } from "../types";
 
-const KIND_LABEL = { recycle: "Moved to Recycle Bin", hardlink: "Replaced with hard links" } as const;
+const KIND_LABEL = {
+  recycle: "Moved to Recycle Bin",
+  hardlink: "Replaced with hard links",
+  move: "Organized (moved / renamed)",
+} as const;
 
 export function HistoryView({ onBack }: { onBack: () => void }) {
   const [batches, setBatches] = useState<HistoryBatch[] | null>(null);
@@ -92,7 +96,12 @@ export function HistoryView({ onBack }: { onBack: () => void }) {
               {b.items.map((i) => (
                 <li key={i.id} className={i.undone ? "undone" : ""}>
                   {i.path}
-                  {i.otherPath && <span className="hint"> (kept: {i.otherPath})</span>}
+                  {i.otherPath && (
+                    <span className="hint">
+                      {" "}
+                      {i.kind === "move" ? `→ ${i.otherPath}` : `(kept: ${i.otherPath})`}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>

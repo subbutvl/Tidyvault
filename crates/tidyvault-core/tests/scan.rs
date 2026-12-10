@@ -430,3 +430,154 @@ fn undo_recycle_finds_file_logged_under_another_path_spelling() {
     assert!(out[0].ok, "{out:?}");
     assert!(a.exists());
 }
+
+mod organize {
+    use super::*;
+    use std::collections::HashMap;
+    use tidyvault_core::actions::undo_batch;
+    use tidyvault_core::organize::{
+        apply_moves, plan_organize, MoveRequest, MoveStatus, OrganizeOptions,
+    };
+
+    fn options(src: &Path, dest: &Path) -> OrganizeOptions {
+        let mut templates = HashMap::new();
+        templates.insert(
+            "ebooks".to_string(),
+            "Ebooks/{author}/{author} - {title}.{ext}".to_string(),
+        );
+        templates.insert(
+            "video".to_string(),
+            "Movies/{title} ({year})/{name}.{ext}".to_string(),
+        );
+        OrganizeOptions {
+            roots: vec![src.to_path_buf()],
+            recursive: true,
+            destination: dest.to_path_buf(),
+            templates,
+            ..Default::default()
+        }
+    }
+
+    fn accept(plan: &[tidyvault_core::organize::PlannedMove]) -> Vec<MoveRequest> {
+        plan.iter()
+            .filter(|m| m.status == MoveStatus::Ready)
+            .map(|m| MoveRequest {
+                from: m.from.clone(),
+                to: m.to.clone(),
+                size: m.size,
+                modified: m.modified,
+            })
+            .collect()
+    }
+
+    fn rel(dest: &Path, p: &str) -> String {
+        Path::new(p)
+            .strip_prefix(dest)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    #[test]
+    fn preview_apply_and_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dest) = (d.path().join("in"), d.path().join("lib"));
+        write(&src.join("misc/Frank Herbert - Dune.pdf"), b"dune");
+        write(&src.join("misc/deeper/Arrival.2016.1080p.mkv"), b"movie");
+        write(&src.join("notes.txt"), b"not organized"); // no template for "other"
+
+        let plan =
+            plan_organize(&options(&src, &dest), &AtomicBool::new(false), |_, _| {}).unwrap();
+        let mut targets: Vec<String> = plan.iter().map(|m| rel(&dest, &m.to)).collect();
+        targets.sort();
+        assert_eq!(
+            targets,
+            vec![
+                "Ebooks/Frank Herbert/Frank Herbert - Dune.pdf",
+                "Movies/Arrival (2016)/Arrival.2016.1080p.mkv"
+            ]
+        );
+        assert!(
+            src.join("misc/Frank Herbert - Dune.pdf").exists(),
+            "preview changes nothing"
+        );
+
+        let mut cache = Cache::open_in_memory().unwrap();
+        let out = apply_moves(&accept(&plan), std::slice::from_ref(&src), &mut cache);
+        assert!(out.iter().all(|o| o.ok), "{out:?}");
+        assert_eq!(
+            fs::read(dest.join("Ebooks/Frank Herbert/Frank Herbert - Dune.pdf")).unwrap(),
+            b"dune"
+        );
+        assert!(!src.join("misc").exists(), "emptied folders are removed");
+        assert!(src.join("notes.txt").exists() && src.exists());
+
+        // Planning the library again: everything is already in place.
+        let again =
+            plan_organize(&options(&dest, &dest), &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert!(
+            again.iter().all(|m| m.status == MoveStatus::AlreadyThere),
+            "{again:?}"
+        );
+
+        let batch = cache.history(1).unwrap()[0].batch_id;
+        let undone = undo_batch(&mut cache, batch).unwrap();
+        assert!(undone.iter().all(|o| o.ok), "{undone:?}");
+        assert_eq!(
+            fs::read(src.join("misc/deeper/Arrival.2016.1080p.mkv")).unwrap(),
+            b"movie"
+        );
+        assert!(!dest
+            .join("Ebooks/Frank Herbert/Frank Herbert - Dune.pdf")
+            .exists());
+    }
+
+    #[test]
+    fn name_clashes_get_a_suffix_and_duplicates_are_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dest) = (d.path().join("in"), d.path().join("lib"));
+        write(&src.join("a/Ann - Book.pdf"), b"first edition");
+        write(&src.join("b/Ann - Book.pdf"), b"second edition");
+        write(&src.join("c/Bob - Same.pdf"), b"identical");
+        write(&dest.join("Ebooks/Bob/Bob - Same.pdf"), b"identical");
+
+        let plan =
+            plan_organize(&options(&src, &dest), &AtomicBool::new(false), |_, _| {}).unwrap();
+        let by_from = |s: &str| plan.iter().find(|m| m.from.contains(s)).unwrap().clone();
+        assert_eq!(
+            rel(&dest, &by_from("a/Ann").to),
+            "Ebooks/Ann/Ann - Book.pdf"
+        );
+        assert_eq!(
+            rel(&dest, &by_from("b/Ann").to),
+            "Ebooks/Ann/Ann - Book (2).pdf"
+        );
+        assert_eq!(by_from("c/Bob").status, MoveStatus::Duplicate);
+    }
+
+    #[test]
+    fn apply_refuses_to_overwrite_and_rechecks_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dest) = (d.path().join("in"), d.path().join("lib"));
+        write(&src.join("Ann - Book.pdf"), b"book");
+        let plan =
+            plan_organize(&options(&src, &dest), &AtomicBool::new(false), |_, _| {}).unwrap();
+        let reqs = accept(&plan);
+        write(Path::new(&reqs[0].to), b"appeared meanwhile");
+        let out = apply_moves(&reqs, &[], &mut Cache::open_in_memory().unwrap());
+        assert!(!out[0].ok);
+        assert_eq!(
+            fs::read(Path::new(&reqs[0].to)).unwrap(),
+            b"appeared meanwhile"
+        );
+        assert!(src.join("Ann - Book.pdf").exists());
+    }
+
+    #[test]
+    fn bad_template_is_rejected_before_anything_happens() {
+        let d = tempfile::tempdir().unwrap();
+        let mut o = options(d.path(), d.path());
+        o.templates.insert("ebooks".into(), "../{title}".into());
+        assert!(plan_organize(&o, &AtomicBool::new(false), |_, _| {}).is_err());
+    }
+}

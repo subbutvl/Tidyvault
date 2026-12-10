@@ -4,8 +4,8 @@ A Windows desktop app for finding duplicate files in a large media collection (e
 comics, movies) and moving the extra copies to the Recycle Bin. Built with Tauri 2 (Rust) and React.
 
 **Done:** exact-duplicate detection, previews, Show in Explorer, auto-select rules, Recycle Bin
-removal (phase 1), plus hard-link merge and History & undo (phase 2). Organize/rename rules and
-"similar file" matching are planned next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+removal (phase 1); hard-link merge and History & undo (phase 2); Organize with folder/name rules
+(phase 3). "Similar file" matching is planned next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ![Results view](docs/screenshot-results.png)
 
@@ -34,6 +34,13 @@ removal (phase 1), plus hard-link merge and History & undo (phase 2). Organize/r
   made under a temporary name and renamed over the duplicate, so a failure never leaves a gap.
 - **History & undo:** every recycle and merge is logged. Undo restores recycled files from the
   Recycle Bin and turns hard links back into separate copies.
+- **Organize:** move and rename files into a tidy library with one rule per type, for example
+  `Ebooks/{author}/{author} - {title}.{ext}` or `Movies/{title} ({year})/{name}.{ext}`. Titles,
+  authors, series and years come from the files themselves (EPUB, PDF, ComicInfo in CBZ, audio
+  tags) or from names like "Author - Title" and "Movie.2016.1080p". You always see a full preview
+  first, name clashes get " (2)", identical files already at the destination are left alone,
+  moves across drives are copied and verified before the original is removed, and every move can
+  be undone from History.
 - Hard links are recognised, so paths that already share the same data are not counted as wasted space.
 
 ## Running it on Windows

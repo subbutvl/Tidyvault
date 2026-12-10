@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api";
 import { HistoryView } from "./components/HistoryView";
+import { OrganizeView } from "./components/OrganizeView";
 import { PreviewPane } from "./components/PreviewPane";
 import { ProgressView } from "./components/ProgressView";
 import { Results } from "./components/Results";
@@ -18,7 +19,7 @@ import {
 } from "./lib/selection";
 import type { DuplicateGroup, ExtensionGroup, Progress, RemoveRequest, ScanResult } from "./types";
 
-type View = "setup" | "scanning" | "results" | "history";
+type View = "setup" | "scanning" | "results" | "history" | "organize";
 
 interface Confirming {
   mode: "recycle" | "link";
@@ -141,7 +142,7 @@ export default function App() {
   }
 
   function openHistory() {
-    if (view === "scanning") return;
+    if (view === "scanning" || view === "history") return;
     setBackView(view);
     setView("history");
   }
@@ -154,10 +155,30 @@ export default function App() {
         <h1>
           <span className="logo">▣</span> Tidyvault
         </h1>
-        <span className="hint">Find duplicate files and send the extras to the Recycle Bin</span>
-        <span className="spacer" />
-        {view !== "history" && view !== "scanning" && <button onClick={openHistory}>History &amp; undo</button>}
+        <nav className="tabs">
+          <button
+            className={["setup", "scanning", "results"].includes(view) ? "active" : ""}
+            onClick={() => view !== "scanning" && setView(result ? "results" : "setup")}
+          >
+            Find duplicates
+          </button>
+          <button
+            className={view === "organize" ? "active" : ""}
+            disabled={view === "scanning"}
+            onClick={() => setView("organize")}
+          >
+            Organize
+          </button>
+          <button className={view === "history" ? "active" : ""} disabled={view === "scanning"} onClick={openHistory}>
+            History &amp; undo
+          </button>
+        </nav>
       </header>
+
+      {/* Kept mounted so a preview survives switching tabs. */}
+      <main className="main narrow" hidden={view !== "organize"}>
+        <OrganizeView />
+      </main>
 
       {view === "history" && (
         <main className="main narrow">

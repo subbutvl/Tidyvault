@@ -81,7 +81,7 @@ export interface CacheStats {
   hashedFiles: number;
 }
 
-export type ActionKind = "recycle" | "hardlink";
+export type ActionKind = "recycle" | "hardlink" | "move";
 
 export interface HistoryItem {
   id: number;
@@ -97,4 +97,31 @@ export interface HistoryBatch {
   batchId: number;
   ts: number;
   items: HistoryItem[];
+}
+
+export interface OrganizeOptions {
+  roots: string[];
+  recursive: boolean;
+  includeHidden: boolean;
+  destination: string;
+  /** Template per type group id (ebooks, comics, audio, video, images, archives, other). */
+  templates: Record<string, string>;
+}
+
+export type MoveStatus = "ready" | "alreadyThere" | "duplicate" | "error";
+
+export interface PlannedMove {
+  from: string;
+  to: string;
+  size: number;
+  modified: number | null;
+  status: MoveStatus;
+  note: string | null;
+}
+
+export interface MoveRequest {
+  from: string;
+  to: string;
+  size: number;
+  modified: number | null;
 }

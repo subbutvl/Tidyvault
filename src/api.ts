@@ -5,6 +5,9 @@ import type {
   CacheStats,
   ExtensionGroup,
   HistoryBatch,
+  MoveRequest,
+  OrganizeOptions,
+  PlannedMove,
   Progress,
   RemoveRequest,
   ScanOptions,
@@ -17,6 +20,11 @@ export const api = {
   cancelScan: () => invoke<void>("cancel_scan"),
   recycleFiles: (requests: RemoveRequest[]) => invoke<ActionOutcome[]>("recycle_files", { requests }),
   linkFiles: (requests: RemoveRequest[]) => invoke<ActionOutcome[]>("link_files", { requests }),
+  planOrganize: (options: OrganizeOptions) => invoke<PlannedMove[]>("plan_organize", { options }),
+  applyMoves: (requests: MoveRequest[], cleanupRoots: string[]) =>
+    invoke<ActionOutcome[]>("apply_moves", { requests, cleanupRoots }),
+  onOrganizeProgress: (cb: (p: { done: number; total: number }) => void): Promise<UnlistenFn> =>
+    listen<{ done: number; total: number }>("organize-progress", (e) => cb(e.payload)),
   listHistory: (limit = 50) => invoke<HistoryBatch[]>("list_history", { limit }),
   undoBatch: (batchId: number) => invoke<ActionOutcome[]>("undo_batch", { batchId }),
   revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),

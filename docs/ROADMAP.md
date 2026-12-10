@@ -14,13 +14,15 @@ Results with preview, Show in Explorer, keep rules and Recycle Bin removal.
   `actions::undo_batch` restores recycled files from the Recycle Bin (`trash::os_limited`) and
   turns links back into separate copies.
 
-## Phase 3 — organize
+## Phase 3 — organize (done)
 
-Rule-based moves/renames such as `Ebooks/{Author}/{Title}.{ext}` or `Movies/{Year}/`. Always
-shown as a preview (old path → new path) before anything moves, logged in the same `actions`
-table (new kind `move`) so it can be undone. Needs
-metadata readers (EPUB OPF, PDF info, ID3/MP4 tags, video container info), stored in a new
-`metadata` table keyed like `files`.
+- `metadata.rs`: best-effort title/author/series/album/year from EPUB (OPF), PDF (Info dict and
+  XMP in the first/last 512 KiB), CBZ (ComicInfo.xml), audio tags (lofty), and file names.
+- `organize.rs`: templates with fields and fallbacks (`{series|Standalone}`, `{album|{parent}}`),
+  Windows-safe names, `plan_organize` (preview, clash suffixes, duplicate detection) and
+  `apply_moves` (re-checks each file, rename or verified copy across drives, logs `move` in the
+  history, optional empty-folder cleanup). Undo moves files back.
+- Not yet: CBR (RAR) metadata, MOBI/AZW metadata, online lookups.
 
 ## Phase 4 — similar files
 

@@ -181,6 +181,17 @@ impl Cache {
         Ok(out)
     }
 
+    /// A file was moved: keep its hashes under the new path.
+    pub fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM files WHERE path = ?1", params![to])?;
+        tx.execute(
+            "UPDATE files SET path = ?2 WHERE path = ?1",
+            params![from, to],
+        )?;
+        tx.commit()
+    }
+
     /// Drop entries for files that no longer exist (deleted, moved, recycled).
     pub fn forget(&mut self, paths: &[String]) -> Result<()> {
         let tx = self.conn.transaction()?;

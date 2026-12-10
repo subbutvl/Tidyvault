@@ -118,6 +118,42 @@ export function installMockBackend() {
           logBatch(cmd === "recycle_files" ? "recycle" : "hardlink", requests);
           return requests.map((r) => ({ path: r.path, ok: true, error: null }));
         }
+        case "plan_organize": {
+          const o = args as { options: { destination: string } };
+          const dest = o.options.destination.replace(/[\\/]+$/, "");
+          const mk = (from: string, to: string, status: string, note: string | null = null) => ({
+            from,
+            to: `${dest}\\${to}`,
+            size: 3 * MB,
+            modified: now,
+            status,
+            note,
+          });
+          return [
+            mk("D:\\Downloads\\Frank Herbert - Dune.epub", "Ebooks\\Frank Herbert\\Frank Herbert - Dune.epub", "ready"),
+            mk("D:\\Downloads\\exhalation.pdf", "Ebooks\\Ted Chiang\\Ted Chiang - Exhalation.pdf", "ready"),
+            mk("D:\\Downloads\\Arrival.2016.1080p.mkv", "Movies\\Arrival (2016)\\Arrival.2016.1080p.mkv", "ready"),
+            mk("D:\\Downloads\\Saga 001.cbz", "Comics\\Saga\\Saga 001.cbz", "ready"),
+            mk(
+              "D:\\Downloads\\old\\Frank Herbert - Dune.epub",
+              "Ebooks\\Frank Herbert\\Frank Herbert - Dune (2).epub",
+              "ready",
+              "renamed to avoid a name clash",
+            ),
+            mk("D:\\Library\\Ebooks\\Ann Leckie\\Ann Leckie - Ancillary Justice.epub", "Ebooks\\Ann Leckie\\Ann Leckie - Ancillary Justice.epub", "alreadyThere"),
+            mk("D:\\Downloads\\Dune.m4b", "Audiobooks\\Frank Herbert\\Dune\\Dune.m4b", "duplicate", "an identical file is already there"),
+          ];
+        }
+        case "apply_moves": {
+          const requests = (args as { requests: { from: string; to: string; size: number }[] }).requests;
+          const ts = Date.now();
+          history.unshift({
+            batchId: ts,
+            ts,
+            items: requests.map((r) => ({ id: nextId++, ts, kind: "move", path: r.from, otherPath: r.to, size: r.size, undone: false })),
+          });
+          return requests.map((r) => ({ path: r.from, ok: true, error: null }));
+        }
         case "list_history":
           return structuredClone(history);
         case "undo_batch": {

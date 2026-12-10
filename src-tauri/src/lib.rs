@@ -11,6 +11,10 @@ use tidyvault_core::actions::{
 use tidyvault_core::cache::CacheStats;
 use tidyvault_core::filters::{ExtensionGroup, EXTENSION_GROUPS};
 use tidyvault_core::history::HistoryBatch;
+use tidyvault_core::organize::{
+    apply_moves as apply_moves_core, plan_organize as plan_organize_core, MoveRequest,
+    OrganizeOptions, PlannedMove,
+};
 use tidyvault_core::{run_scan, Cache, ScanOptions, ScanResult};
 
 struct AppState {
@@ -89,6 +93,48 @@ async fn link_files(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Clone, serde::Serialize)]
+struct OrganizeProgress {
+    done: u64,
+    total: u64,
+}
+
+#[tauri::command]
+async fn plan_organize(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    options: OrganizeOptions,
+) -> Result<Vec<PlannedMove>, String> {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err("A scan is already running".into());
+    }
+    let guard = ScanGuard(state.scanning.clone());
+    state.cancel.store(false, Ordering::SeqCst);
+    let cancel = state.cancel.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        plan_organize_core(&options, &cancel, |done, total| {
+            let _ = app.emit("organize-progress", OrganizeProgress { done, total });
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn apply_moves(
+    state: State<'_, AppState>,
+    requests: Vec<MoveRequest>,
+    cleanup_roots: Vec<PathBuf>,
+) -> Result<Vec<ActionOutcome>, String> {
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        apply_moves_core(&requests, &cleanup_roots, &mut cache)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn list_history(
     state: State<'_, AppState>,
@@ -154,6 +200,8 @@ pub fn run() {
             cancel_scan,
             recycle_files,
             link_files,
+            plan_organize,
+            apply_moves,
             list_history,
             undo_batch,
             reveal_in_explorer,
