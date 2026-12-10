@@ -81,6 +81,14 @@ audiobook in another format or quality (phase 4). See [docs/ROADMAP.md](docs/ROA
   - Movie and audiobook lengths are read from the file (MKV/WebM, MP4/MOV, AVI, and audio tags)
     and shown next to each file. Copies whose lengths clearly differ (another cut, or another
     film with the same name) are split into separate sets.
+  - Images that are the same picture at another size, quality or format (JPG, PNG, WEBP, GIF,
+    BMP, TIFF), matched by how they look, with a small thumbnail of each. **Picture match** sets
+    how close they must be. Rotated, mirrored or heavily cropped copies, and HEIC/RAW photos,
+    are not matched.
+  - Comics (CBZ) with the same cover, even when their names say nothing (`pg_upload_final.cbz`).
+    Only comics that no title matched are compared this way, and covers must match closely,
+    since covers of one series share a layout. Turn it off with **Also compare comic covers**.
+  - Picture fingerprints are kept in the cache, so searching the same folders again is fast.
   - It only suggests: nothing is ticked for you. Each set shows a suggested copy to keep (best
     quality, then EPUB / CBZ / M4B, then the largest), which you can change with ★. Ticked files go
     to the Recycle Bin after a confirmation, the kept copy must still be there and unchanged, and
@@ -146,7 +154,7 @@ The app itself is `target\release\tidyvault.exe`.
 ```
 crates/tidyvault-core/   Rust library: walking, hashing, SQLite cache, grouping, Recycle Bin,
                          metadata readers, organize rules and similar-file matching
-                         (metadata.rs, organize.rs, similar.rs).
+                         (metadata.rs, organize.rs, similar.rs, visual.rs).
                          No GUI code, fully unit-tested (`cargo test -p tidyvault-core`).
 src-tauri/               Tauri app: thin commands over the core crate.
   src/platform.rs        The only OS-specific code in the app (Explorer, default app).

@@ -182,6 +182,15 @@ function mockSimilar(): SimilarResult {
       sf("D:\\Ebooks\\Stephen King\\The Shawshank Redemption.epub", 0.4, 300, { title: "The Shawshank Redemption", author: "Stephen King", fromTags: true }),
       sf("E:\\Old\\Stephen King - Shawshank Redemtion.pdf", 3.2, 2400, { title: "Shawshank Redemtion", author: "Stephen King" }),
     ], 0), fuzzy: true },
+    { ...group(6, "images", "IMG_2041", "same picture, other size", [
+      sf("D:\\Photos\\2019\\IMG_2041.jpg", 6.2, 2000, { title: "IMG_2041", quality: "4032 × 3024", width: 4032, height: 3024 }),
+      sf("E:\\Phone backup\\IMG_2041 (1).jpg", 0.9, 1500, { title: "IMG_2041 (1)", quality: "1600 × 1200", width: 1600, height: 1200 }),
+      sf("E:\\Shared\\beach.png", 3.1, 900, { title: "beach", quality: "1600 × 1200", width: 1600, height: 1200 }),
+    ], 0), visual: true },
+    { ...group(7, "comics", "Paper Girls #1", "covers look alike", [
+      sf("D:\\Comics\\Paper Girls\\Paper Girls 001 (2015).cbz", 52, 700, { title: "Paper Girls", width: 1988, height: 3056 }),
+      sf("E:\\Downloads\\pg_upload_final.cbz", 38, 60, { title: "pg_upload_final", width: 1325, height: 2037 }),
+    ], 0), visual: true, fuzzy: true },
   ];
   return { groups, filesScanned: 18_432, cancelled: false, elapsedMs: 41_000, errors: [], errorCount: 0 };
 }

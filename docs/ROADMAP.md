@@ -67,12 +67,23 @@ cost stays low on large libraries. `duration.rs` reads lengths from container he
 Info, MP4 `mvhd`, AVI `avih`, lofty for audio); `split_by_duration` splits a set when lengths
 differ by more than 5 % / 3 min (video) or 3 % / 1 min (audio).
 
-Later: perceptual hashes for comic pages and images.
+Phase 7 added matching by look. `visual.rs` makes a 64-bit difference hash (9×8 grey cells, each
+bit "brighter than its right-hand neighbour") of an image or of a CBZ's first page in natural
+order; JPEGs are decoded at 1/8 size with `jpeg-decoder`, other formats with `image`. Plain
+pictures get no fingerprint. Fingerprints are cached in the `fingerprints` table (schema v5,
+`visual::FINGERPRINT_VERSION`). `similar::group_by_look` uses a BK-tree: each not yet matched
+picture (by path) takes every not yet matched picture within `picture_distance` bits (default 6,
+at most 12; covers at most 4) and of the same shape (aspect ratio within 12 %), so sets never
+chain. Covers are only compared for comics that no title set holds, so a file is in one set at
+most; the UI also never removes a file that is kept in another set.
+
+Later ideas: comic pages beyond the cover, CBR covers (needs a RAR reader), HEIC, rotated copies.
 
 ## Cache schema
 
-`files(path PRIMARY KEY, size, mtime, partial_hash, full_hash, seen_at)` with indexes on `size`
-and `full_hash`. Hashes are only trusted if size and mtime still match. Schema changes bump
+`files(path PRIMARY KEY, size, mtime, partial_hash, full_hash, seen_at, hidden)` with indexes on
+`size` and `full_hash`; `actions` (history), `metadata` (titles, authors…) and `fingerprints`
+(picture hashes, schema v5). Hashes are only trusted if size and mtime still match. Schema changes bump
 `PRAGMA user_version` in `cache.rs`.
 
 ## macOS later

@@ -14,7 +14,11 @@ pub type HashRow = (String, u64, i64, Option<String>, Option<String>);
 /// (path, size, mtime, category, metadata) to store after reading a file's information.
 pub type MetaRow = (String, u64, i64, String, crate::metadata::FileMeta);
 
-const SCHEMA_VERSION: i32 = 4;
+/// (path, size, mtime, fingerprint) to store after looking at a picture. `None`: the picture
+/// could not be read or is plain, so it is not looked at again until it changes.
+pub type PrintRow = (String, u64, i64, Option<crate::visual::Fingerprint>);
+
+const SCHEMA_VERSION: i32 = 5;
 
 /// Bump when the metadata readers change, so cached results from older readers are ignored.
 pub const META_VERSION: i64 = 2;
@@ -105,6 +109,20 @@ impl Cache {
                  );",
             )?;
         }
+        if version < 5 {
+            // v5: visual fingerprints of pictures and comic covers.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS fingerprints (
+                    path    TEXT PRIMARY KEY,
+                    size    INTEGER NOT NULL,
+                    mtime   INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    hash    INTEGER,
+                    width   INTEGER,
+                    height  INTEGER
+                 );",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -155,6 +173,70 @@ impl Cache {
             for (path, size, mtime, cat, meta) in rows {
                 let json = serde_json::to_string(meta).unwrap_or_default();
                 stmt.execute(params![path, *size as i64, mtime, cat, META_VERSION, json])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Fingerprints made earlier for `files` (path, size, mtime) that haven't changed since.
+    /// A `None` value means the picture was looked at and had no usable fingerprint.
+    pub fn cached_fingerprints(
+        &self,
+        files: &[(&str, u64, i64)],
+    ) -> Result<std::collections::HashMap<String, Option<crate::visual::Fingerprint>>> {
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT hash, width, height FROM fingerprints
+             WHERE path = ?1 AND size = ?2 AND mtime = ?3 AND version = ?4",
+        )?;
+        for (path, size, mtime) in files {
+            let row = stmt
+                .query_row(
+                    params![
+                        path,
+                        *size as i64,
+                        mtime,
+                        crate::visual::FINGERPRINT_VERSION
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((hash, w, h)) = row {
+                let print = hash.map(|hash| crate::visual::Fingerprint {
+                    hash: hash as u64,
+                    width: w.unwrap_or(0) as u32,
+                    height: h.unwrap_or(0) as u32,
+                });
+                out.insert(path.to_string(), print);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remember fingerprints: (path, size, mtime, fingerprint).
+    pub fn store_fingerprints(&mut self, rows: &[PrintRow]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO fingerprints (path, size, mtime, version, hash, width, height)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (path, size, mtime, print) in rows {
+                stmt.execute(params![
+                    path,
+                    *size as i64,
+                    mtime,
+                    crate::visual::FINGERPRINT_VERSION,
+                    print.map(|p| p.hash as i64),
+                    print.map(|p| p.width as i64),
+                    print.map(|p| p.height as i64),
+                ])?;
             }
         }
         tx.commit()
@@ -255,9 +337,11 @@ impl Cache {
         {
             let mut stmt = tx.prepare_cached("DELETE FROM files WHERE path = ?1")?;
             let mut meta = tx.prepare_cached("DELETE FROM metadata WHERE path = ?1")?;
+            let mut prints = tx.prepare_cached("DELETE FROM fingerprints WHERE path = ?1")?;
             for p in paths {
                 stmt.execute(params![p])?;
                 meta.execute(params![p])?;
+                prints.execute(params![p])?;
             }
         }
         tx.commit()
@@ -271,6 +355,10 @@ impl Cache {
         )?;
         self.conn.execute(
             "UPDATE OR REPLACE metadata SET path = ?2 WHERE path = ?1",
+            params![from, to],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE fingerprints SET path = ?2 WHERE path = ?1",
             params![from, to],
         )?;
         Ok(())
@@ -292,8 +380,9 @@ impl Cache {
 
     /// Forget remembered files and hashes. The action history is kept so undo still works.
     pub fn clear(&mut self) -> Result<()> {
-        self.conn
-            .execute_batch("DELETE FROM files; DELETE FROM metadata; VACUUM;")
+        self.conn.execute_batch(
+            "DELETE FROM files; DELETE FROM metadata; DELETE FROM fingerprints; VACUUM;",
+        )
     }
 }
 
@@ -347,6 +436,29 @@ mod tests {
         assert_eq!(c.hashes("old", 10, 1).unwrap().1.as_deref(), Some("f"));
         assert!(!c.files_with_sizes(&[10]).unwrap()[0].hidden);
         assert!(c.history(5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fingerprints_survive_only_if_file_unchanged() {
+        let mut c = Cache::open_in_memory().unwrap();
+        let p = crate::visual::Fingerprint {
+            hash: u64::MAX - 5,
+            width: 40,
+            height: 30,
+        };
+        c.store_fingerprints(&[("a".into(), 10, 1, Some(p)), ("b".into(), 5, 1, None)])
+            .unwrap();
+        let got = c
+            .cached_fingerprints(&[("a", 10, 1), ("b", 5, 1), ("a2", 1, 1)])
+            .unwrap();
+        assert_eq!(got.get("a"), Some(&Some(p)));
+        assert_eq!(got.get("b"), Some(&None));
+        assert!(!got.contains_key("a2"));
+        assert!(c.cached_fingerprints(&[("a", 10, 2)]).unwrap().is_empty());
+        c.rename_path("a", "z").unwrap();
+        assert_eq!(c.cached_fingerprints(&[("z", 10, 1)]).unwrap().len(), 1);
+        c.forget(&["z".into()]).unwrap();
+        assert!(c.cached_fingerprints(&[("z", 10, 1)]).unwrap().is_empty());
     }
 
     #[test]

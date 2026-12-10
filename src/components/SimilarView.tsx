@@ -1,3 +1,4 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
@@ -7,6 +8,7 @@ import {
   DEFAULT_SIMILAR,
   filterSimilar,
   keptPath,
+  PICTURE_MATCH,
   SIMILAR_KINDS,
   toSimilarOptions,
   withoutSimilarPaths,
@@ -27,7 +29,11 @@ const THREAD_CHOICES = [
 function load(): SimilarSettings {
   try {
     const raw = localStorage.getItem("tidyvault.similar");
-    return raw ? { ...DEFAULT_SIMILAR, ...JSON.parse(raw) } : DEFAULT_SIMILAR;
+    if (!raw) return DEFAULT_SIMILAR;
+    const saved = JSON.parse(raw);
+    // Settings saved before images could be matched: offer the new kind too.
+    if (saved.pictureDistance === undefined && Array.isArray(saved.kinds)) saved.kinds = [...saved.kinds, "images"];
+    return { ...DEFAULT_SIMILAR, ...saved };
   } catch {
     return DEFAULT_SIMILAR;
   }
@@ -38,7 +44,7 @@ function details(f: SimilarFile): string {
     f.title && `Title: ${f.title}`,
     f.author && `Author: ${f.author}`,
     f.year && `Year: ${f.year}`,
-    f.quality && `Quality: ${f.quality}`,
+    f.quality && `${f.width ? "Size" : "Quality"}: ${f.quality}`,
     f.durationMs && `Length: ${formatDuration(f.durationMs)}`,
   ].filter(Boolean);
   return `${parts.join("\n")}\n(${f.fromTags ? "read from the file's own information" : "guessed from the file name"})`;
@@ -167,10 +173,11 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
           <h2 style={{ margin: 0 }}>Similar files</h2>
         </div>
         <p className="hint">
-          Finds files that are probably the same book, comic, movie or audiobook but not exact copies: the same book
-          as PDF and EPUB, or the same movie in 720p and 1080p. Matches come from each file's own information and its
-          name, so they are suggestions: nothing is ticked for you, and you choose what to keep. Exact copies are
-          found faster and more surely in Find duplicates.
+          Finds files that are probably the same book, comic, movie, audiobook or picture but not exact copies: the
+          same book as PDF and EPUB, the same movie in 720p and 1080p, or the same photo saved smaller. Books, movies
+          and audiobooks are matched by their own information and name; pictures and comic covers by how they look.
+          Matches are suggestions: nothing is ticked for you, and you choose what to keep. Exact copies are found
+          faster and more surely in Find duplicates.
         </p>
 
         <section className="card">
@@ -231,6 +238,35 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
               Include hidden and system files
             </label>
           </div>
+          <div className="options">
+            <label className="field" title="How close two pictures must look to be shown as the same">
+              Picture match
+              <select
+                value={s.pictureDistance}
+                disabled={!s.kinds.includes("images") && !(s.kinds.includes("comics") && s.compareCovers)}
+                onChange={(e) => set({ pictureDistance: Number(e.target.value) })}
+              >
+                {PICTURE_MATCH.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="check" title="Finds the same comic under a name that says nothing (CBZ only)">
+              <input
+                type="checkbox"
+                checked={s.compareCovers}
+                disabled={!s.kinds.includes("comics")}
+                onChange={(e) => set({ compareCovers: e.target.checked })}
+              />
+              Also compare comic covers
+            </label>
+          </div>
+          <p className="hint">
+            Pictures are compared by a small fingerprint of how they look, kept for next time. Rotated, mirrored or
+            heavily cropped copies are not found. HEIC and RAW photos, and CBR comics, are skipped.
+          </p>
         </section>
 
         {error && <div className="error-box">{error}</div>}
@@ -255,7 +291,7 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
     const reading = p?.phase === "indexing" && p.total > 0;
     return (
       <div className="progress-view card">
-        <h2>{!p || p.phase === "walking" ? "Looking for files" : reading ? "Reading titles" : "Matching"}</h2>
+        <h2>{!p || p.phase === "walking" ? "Looking for files" : reading ? "Reading titles and pictures" : "Matching"}</h2>
         <div className={`bar ${reading ? "" : "indeterminate"}`}>
           <div style={{ width: reading ? `${((p!.done / p!.total) * 100).toFixed(1)}%` : undefined }} />
         </div>
@@ -353,7 +389,16 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
             <section key={g.id} className="group card">
               <header>
                 <strong>{g.label}</strong>
-                <span className={`tag ${g.fuzzy ? "link" : "lib"}`} title={g.fuzzy ? "The names differ a little; check before removing anything." : undefined}>
+                <span
+                  className={`tag ${g.fuzzy ? "link" : "lib"}`}
+                  title={
+                    g.fuzzy
+                      ? g.visual
+                        ? "The pictures differ a little; open them before removing anything."
+                        : "The names differ a little; check before removing anything."
+                      : undefined
+                  }
+                >
                   {g.reason}
                 </span>
                 <span className="hint">
@@ -390,6 +435,15 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
                           )}
                         </td>
                         <td className="name" title={details(f)}>
+                          {g.category === "images" && (
+                            <img
+                              className="thumb"
+                              src={convertFileSrc(f.path)}
+                              alt=""
+                              loading="lazy"
+                              onError={(e) => (e.currentTarget.style.visibility = "hidden")}
+                            />
+                          )}
                           {name}
                           {i === g.suggestedKeep && <span className="tag keep">suggested</span>}
                         </td>
@@ -459,7 +513,8 @@ export function SimilarView({ onBack, onOpenHistory }: { onBack: () => void; onO
           <div className="modal card">
             <h2>Move {plural(confirming.length, "file")} to the Recycle Bin?</h2>
             <p>
-              These are not exact copies: each one is matched to the copy you keep by title. This frees about{" "}
+              These are not exact copies: each one is matched to the copy you keep by its title or by how it looks. This
+              frees about{" "}
               <strong>{formatBytes(confirming.reduce((n, x) => n + x.size, 0))}</strong>. The copy marked "keep" in
               each set stays, and you can undo this from <strong>History &amp; undo</strong>.
             </p>
