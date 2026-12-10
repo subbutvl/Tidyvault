@@ -7,7 +7,7 @@
 //! suggestions; nothing is selected or removed automatically.
 
 use crate::fileid::file_identity;
-use crate::metadata::{read_metadata, FileMeta, MetaSource};
+use crate::metadata::{FileMeta, MetaReader, MetaSource};
 use crate::model::{Phase, Progress};
 use crate::organize::category_of;
 use crate::walk::{path_key, walk_files, WalkOptions};
@@ -467,6 +467,19 @@ pub fn find_similar<F>(
 where
     F: Fn(&Progress) + Sync,
 {
+    find_similar_cached(opts, None, cancel, on_progress)
+}
+
+/// [`find_similar`] that reuses (and stores) file information in `cache`.
+pub fn find_similar_cached<F>(
+    opts: &SimilarOptions,
+    cache: Option<&mut crate::cache::Cache>,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<SimilarResult, SimilarError>
+where
+    F: Fn(&Progress) + Sync,
+{
     let started = Instant::now();
     if opts.roots.is_empty() {
         return Err(SimilarError::NoRoots);
@@ -584,6 +597,11 @@ where
         // ---- 2. Read titles ------------------------------------------------------------
         *phase.lock().unwrap() = Phase::Indexing;
         total_n.store(files.len() as u64, Ordering::Relaxed);
+        let wanted_files: Vec<(&Path, u64, Option<i64>, &str)> = files
+            .iter()
+            .filter_map(|f| Some((f.path.as_path(), f.size, f.modified, wanted(&f.path)?)))
+            .collect();
+        let reader = MetaReader::new(cache.as_deref(), &wanted_files);
         let items: Vec<Item> = if result.cancelled {
             Vec::new()
         } else {
@@ -601,13 +619,14 @@ where
                             }
                         }
                         let category = wanted(&f.path)?;
-                        let meta: FileMeta = read_metadata(&f.path, category);
+                        let meta: FileMeta = reader.read(&f.path, f.size, f.modified, category);
                         let stem = f.path.file_stem()?.to_string_lossy().into_owned();
                         make_item(f, category, &stem, meta)
                     })
                     .collect()
             })
         };
+        reader.finish(cache);
         if cancel.load(Ordering::Relaxed) {
             result.cancelled = true;
         }

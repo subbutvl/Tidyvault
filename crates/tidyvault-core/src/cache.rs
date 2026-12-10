@@ -11,7 +11,13 @@ pub type Result<T> = rusqlite::Result<T>;
 /// (path, size, mtime, partial hash, full hash) to store after hashing.
 pub type HashRow = (String, u64, i64, Option<String>, Option<String>);
 
-const SCHEMA_VERSION: i32 = 3;
+/// (path, size, mtime, category, metadata) to store after reading a file's information.
+pub type MetaRow = (String, u64, i64, String, crate::metadata::FileMeta);
+
+const SCHEMA_VERSION: i32 = 4;
+
+/// Bump when the metadata readers change, so cached results from older readers are ignored.
+pub const META_VERSION: i64 = 1;
 
 pub struct Cache {
     pub(crate) conn: Connection,
@@ -86,10 +92,72 @@ impl Cache {
                  CREATE INDEX IF NOT EXISTS actions_batch ON actions(batch_id);",
             )?;
         }
+        if version < 4 {
+            // v4: what Organize and Similar files read from each file (title, author...).
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS metadata (
+                    path     TEXT PRIMARY KEY,
+                    size     INTEGER NOT NULL,
+                    mtime    INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    version  INTEGER NOT NULL,
+                    json     TEXT NOT NULL
+                 );",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         Ok(Self { conn })
+    }
+
+    /// Metadata read earlier for `files` (path, size, mtime, category), for those whose size,
+    /// modified time and category still match and that were read by the current readers.
+    pub fn cached_metadata(
+        &self,
+        files: &[(&str, u64, i64, &str)],
+    ) -> Result<std::collections::HashMap<String, crate::metadata::FileMeta>> {
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT size, mtime, category, version, json FROM metadata WHERE path = ?1",
+        )?;
+        for (path, size, mtime, cat) in files {
+            let row = stmt
+                .query_row(params![path], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((s, m, c, v, json)) = row {
+                if s as u64 == *size && m == *mtime && c == *cat && v == META_VERSION {
+                    if let Ok(meta) = serde_json::from_str(&json) {
+                        out.insert(path.to_string(), meta);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remember metadata read from files: (path, size, mtime, category, metadata).
+    pub fn store_metadata(&mut self, rows: &[MetaRow]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO metadata (path, size, mtime, category, version, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (path, size, mtime, cat, meta) in rows {
+                let json = serde_json::to_string(meta).unwrap_or_default();
+                stmt.execute(params![path, *size as i64, mtime, cat, META_VERSION, json])?;
+            }
+        }
+        tx.commit()
     }
 
     /// Record files seen by a walk. Hashes are kept if size and mtime are unchanged,
@@ -186,8 +254,10 @@ impl Cache {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached("DELETE FROM files WHERE path = ?1")?;
+            let mut meta = tx.prepare_cached("DELETE FROM metadata WHERE path = ?1")?;
             for p in paths {
                 stmt.execute(params![p])?;
+                meta.execute(params![p])?;
             }
         }
         tx.commit()
@@ -197,6 +267,10 @@ impl Cache {
     pub fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE OR REPLACE files SET path = ?2 WHERE path = ?1",
+            params![from, to],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE metadata SET path = ?2 WHERE path = ?1",
             params![from, to],
         )?;
         Ok(())
@@ -218,7 +292,8 @@ impl Cache {
 
     /// Forget remembered files and hashes. The action history is kept so undo still works.
     pub fn clear(&mut self) -> Result<()> {
-        self.conn.execute_batch("DELETE FROM files; VACUUM;")
+        self.conn
+            .execute_batch("DELETE FROM files; DELETE FROM metadata; VACUUM;")
     }
 }
 

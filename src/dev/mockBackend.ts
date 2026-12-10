@@ -125,6 +125,8 @@ function mockPlan(opts: OrganizeOptions): OrganizePlan {
     row("D:\\Downloads\\scan0001.pdf", "Ebooks\\William Gibson\\Pattern Recognition.pdf", "ebooks", meta({ title: "Pattern Recognition", author: "William Gibson" })),
     row("D:\\Downloads\\Frank Herbert - Dune Messiah (1969).pdf", "Ebooks\\Frank Herbert\\Dune Messiah.pdf", "ebooks", meta({ title: "Dune Messiah", author: "Frank Herbert", year: 1969 }, "name")),
     row("D:\\Downloads\\Arrival.2016.1080p.BluRay.x264.mkv", "Movies\\Arrival (2016)\\Arrival (2016) (2).mkv", "video", meta({ title: "Arrival", year: 2016 }, "name"), { renamed: true, size: 4300 * MB }),
+    row("D:\\Downloads\\Arrival.2016.1080p.BluRay.x264.en.srt", "Movies\\Arrival (2016)\\Arrival (2016) (2).en.srt", "other", meta({}, "name"), { size: 90_000, sidecarOf: "D:\\Downloads\\Arrival.2016.1080p.BluRay.x264.mkv" }),
+    row("D:\\Downloads\\Arrival.2016.1080p.BluRay.x264.nfo", "Movies\\Arrival (2016)\\Arrival (2016) (2).nfo", "other", meta({}, "name"), { size: 4_000, sidecarOf: "D:\\Downloads\\Arrival.2016.1080p.BluRay.x264.mkv" }),
     row("D:\\Downloads\\Saga 012 (2013) (Digital).cbr", "Comics\\Saga\\Saga 012.cbr", "comics", meta({ series: "Saga", number: "012", year: 2013 }, "name")),
     row("D:\\Downloads\\old\\Saga Vol. 01.cbz", "Comics\\Saga\\Saga Vol 01.cbz", "comics", meta({ series: "Saga", number: "Vol 01", author: "Brian K. Vaughan" })),
     row("D:\\Downloads\\Dune\\Dune - Part 01.mp3", "Audiobooks\\Frank Herbert\\Dune\\Dune - Part 01.mp3", "audio", meta({ title: "Dune", author: "Frank Herbert", year: 2007 })),

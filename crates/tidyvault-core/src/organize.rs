@@ -11,12 +11,12 @@ use crate::cache::Cache;
 use crate::fileid::{is_cross_device, rename_no_replace};
 use crate::filters::EXTENSION_GROUPS;
 use crate::history::{ActionKind, LogEntry};
-use crate::metadata::{read_metadata, FileMeta};
+use crate::metadata::{FileMeta, MetaReader};
 use crate::model::{Phase, Progress};
 use crate::walk::{path_key, to_ms, walk_files, WalkOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -57,6 +57,9 @@ pub struct OrganizeOptions {
     pub templates: BTreeMap<String, String>,
     /// Threads used to read file information.
     pub threads: usize,
+    /// Move subtitles, `.nfo` files and cover images along with the movie, book or audiobook
+    /// they belong to (see [`find_sidecars`]).
+    pub move_sidecars: bool,
 }
 
 impl Default for OrganizeOptions {
@@ -69,6 +72,7 @@ impl Default for OrganizeOptions {
             target_root: PathBuf::new(),
             templates: BTreeMap::new(),
             threads: 2,
+            move_sidecars: true,
         }
     }
 }
@@ -101,6 +105,9 @@ pub struct PlannedMove {
     /// The rule's path was taken (by an existing file or another file in this plan), so a
     /// number was added: `Title (2).epub`.
     pub renamed: bool,
+    /// For a subtitle, `.nfo` or cover file: the file it goes with (its `from` path).
+    #[serde(default)]
+    pub sidecar_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -470,6 +477,20 @@ pub fn plan_organize<F>(
 where
     F: Fn(&Progress) + Sync,
 {
+    plan_organize_cached(opts, None, cancel, on_progress)
+}
+
+/// [`plan_organize`] that reuses file information stored by earlier runs in `cache` (and
+/// stores what it reads), so previewing the same folders again is fast.
+pub fn plan_organize_cached<F>(
+    opts: &OrganizeOptions,
+    cache: Option<&mut Cache>,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<OrganizePlan, OrganizeError>
+where
+    F: Fn(&Progress) + Sync,
+{
     let started = Instant::now();
     if opts.roots.is_empty() {
         return Err(OrganizeError::NoRoots);
@@ -564,6 +585,12 @@ where
         // ---- 2. Read file information (only for files a rule applies to) ----------------
         *phase.lock().unwrap() = Phase::Indexing;
         total_n.store(files.len() as u64, Ordering::Relaxed);
+        let wanted: Vec<(&Path, u64, Option<i64>, &str)> = files
+            .iter()
+            .map(|f| (f.path.as_path(), f.size, f.modified, category_of(&f.path)))
+            .filter(|w| templates.contains_key(w.3))
+            .collect();
+        let reader = MetaReader::new(cache.as_deref(), &wanted);
         let metas: Vec<Option<FileMeta>> = if plan.cancelled {
             Vec::new()
         } else {
@@ -577,7 +604,7 @@ where
                             let cat = category_of(&f.path);
                             templates
                                 .contains_key(cat)
-                                .then(|| read_metadata(&f.path, cat))
+                                .then(|| reader.read(&f.path, f.size, f.modified, cat))
                         };
                         let d = done_n.fetch_add(1, Ordering::Relaxed);
                         if d.is_multiple_of(64) {
@@ -590,6 +617,7 @@ where
                     .collect()
             })
         };
+        reader.finish(cache);
         if cancel.load(Ordering::Relaxed) {
             plan.cancelled = true;
         }
@@ -691,14 +719,247 @@ where
                         meta: meta.unwrap_or_default(),
                         status,
                         renamed,
+                        sidecar_of: None,
                     }
                 })
                 .collect();
+            if opts.move_sidecars {
+                attach_sidecars(&mut plan.moves, &mut claimed, opts.include_hidden);
+            }
         }
         finished.store(true, Ordering::Relaxed);
     });
     plan.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(plan)
+}
+
+// ---- Sidecar files ------------------------------------------------------------------------
+
+/// Kinds of files that sidecars belong to.
+const MAIN_CATEGORIES: &[&str] = &["video", "ebooks", "comics", "audio"];
+
+/// Extensions of files that only make sense next to a movie, book or audiobook.
+const SIDECAR_EXTS: &[&str] = &[
+    "srt", "sub", "idx", "ass", "ssa", "vtt", "smi", "sup", "nfo", "jpg", "jpeg", "png", "webp",
+    "tbn", "opf",
+];
+
+/// Names used by media players and Calibre for the one item in a folder, e.g. `poster.jpg`.
+const FOLDER_SIDECAR_STEMS: &[&str] = &[
+    "poster",
+    "fanart",
+    "folder",
+    "cover",
+    "banner",
+    "landscape",
+    "clearlogo",
+    "clearart",
+    "disc",
+    "thumb",
+    "backdrop",
+    "movie",
+    "metadata",
+];
+
+fn lower_ext(p: &Path) -> String {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// How a sidecar's name relates to its main file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SidecarName {
+    /// Starts with the main file's name: keep what follows it (`.en.srt`, `-poster.jpg`).
+    Suffix(String),
+    /// A folder-level name such as `poster.jpg`: keep it as is.
+    Same(String),
+}
+
+/// Sidecars of each main file in one folder. `mains` are the movie/book/audio files there
+/// (full paths). A file named after several mains (`Movie.srt` vs `Movie Part 2.mkv`) goes
+/// with the longest matching name. Folder-level names (`poster.jpg`, `movie.nfo`) only go
+/// with a main file when it is the only one in its folder.
+pub fn find_sidecars(
+    dir: &Path,
+    mains: &[PathBuf],
+    include_hidden: bool,
+) -> Vec<(PathBuf, usize, SidecarName)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+    // Count every movie/book/comic/audio file here, not only the ones being organized: a
+    // folder-level poster belongs to the folder's one item only if there really is one.
+    let media_here = entries
+        .iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| MAIN_CATEGORIES.contains(&category_of(&e.path())))
+        .count();
+    let stems: Vec<String> = mains
+        .iter()
+        .map(|m| {
+            m.file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        })
+        .collect();
+    let main_keys: HashSet<String> = mains.iter().map(|m| path_key(m)).collect();
+    let mut out = Vec::new();
+    for e in entries {
+        let path = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() || main_keys.contains(&path_key(&path)) {
+            continue;
+        }
+        if !include_hidden && crate::filters::is_hidden(&path, &meta) {
+            continue;
+        }
+        let ext = lower_ext(&path);
+        if !SIDECAR_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        let best = stems
+            .iter()
+            .enumerate()
+            .filter(|(_, st)| {
+                !st.is_empty()
+                    && lower.starts_with(st.as_str())
+                    && lower[st.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| matches!(c, '.' | '-' | '_' | ' '))
+            })
+            .max_by_key(|(_, st)| st.len());
+        if let Some((i, st)) = best {
+            // Keep the original spelling of what follows the shared name.
+            let suffix = name
+                .char_indices()
+                .nth(st.chars().count())
+                .map(|(b, _)| name[b..].to_string())
+                .unwrap_or_default();
+            out.push((path, i, SidecarName::Suffix(suffix)));
+        } else if mains.len() == 1 && media_here == 1 {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if FOLDER_SIDECAR_STEMS.contains(&stem.as_str()) {
+                out.push((path, 0, SidecarName::Same(name)));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Add a move for each sidecar of a file that moves, right after it. Sidecars that a rule
+/// already handles are left to their rule; ones without a rule are taken over.
+fn attach_sidecars(
+    moves: &mut Vec<PlannedMove>,
+    claimed: &mut HashSet<String>,
+    include_hidden: bool,
+) {
+    let mut by_dir: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (i, m) in moves.iter().enumerate() {
+        if MAIN_CATEGORIES.contains(&m.category.as_str()) {
+            if let Some(d) = Path::new(&m.from).parent() {
+                by_dir.entry(d.to_path_buf()).or_default().push(i);
+            }
+        }
+    }
+    let index: HashMap<String, usize> = moves
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (path_key(Path::new(&m.from)), i))
+        .collect();
+    // (main index, sidecar move)
+    let mut added: Vec<(usize, PlannedMove)> = Vec::new();
+    let mut taken_over: HashSet<usize> = HashSet::new();
+    for (dir, idxs) in by_dir {
+        if !idxs.iter().any(|&i| moves[i].status == PlanStatus::Move) {
+            continue;
+        }
+        let mains: Vec<PathBuf> = idxs
+            .iter()
+            .map(|&i| PathBuf::from(&moves[i].from))
+            .collect();
+        for (path, which, name) in find_sidecars(&dir, &mains, include_hidden) {
+            let main = &moves[idxs[which]];
+            if main.status != PlanStatus::Move {
+                continue;
+            }
+            if let Some(&j) = index.get(&path_key(&path)) {
+                if moves[j].status != PlanStatus::NoRule {
+                    continue; // a rule of its own decides where it goes
+                }
+                taken_over.insert(j);
+            }
+            let main_to = Path::new(&main.to);
+            let Some(dest_dir) = main_to.parent() else {
+                continue;
+            };
+            let file_name = match name {
+                SidecarName::Suffix(sfx) => format!(
+                    "{}{sfx}",
+                    main_to
+                        .file_stem()
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default()
+                ),
+                SidecarName::Same(n) => n,
+            };
+            let to = dest_dir.join(file_name);
+            if path_key(&to) == path_key(&path) {
+                continue;
+            }
+            let mut chosen = to.clone();
+            let mut n = 2;
+            while (claimed.contains(&path_key(&chosen)) || chosen.symlink_metadata().is_ok())
+                && n < 10_000
+            {
+                chosen = numbered(&to, n);
+                n += 1;
+            }
+            claimed.insert(path_key(&chosen));
+            let meta = std::fs::metadata(&path).ok();
+            added.push((
+                idxs[which],
+                PlannedMove {
+                    from: path.to_string_lossy().into_owned(),
+                    to: chosen.to_string_lossy().into_owned(),
+                    size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    modified: meta.and_then(|m| to_ms(m.modified())),
+                    category: category_of(&path).to_string(),
+                    meta: FileMeta::default(),
+                    status: PlanStatus::Move,
+                    renamed: chosen != to,
+                    sidecar_of: Some(main.from.clone()),
+                },
+            ));
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let mut after: HashMap<usize, Vec<PlannedMove>> = HashMap::new();
+    for (i, m) in added {
+        after.entry(i).or_default().push(m);
+    }
+    let old = std::mem::take(moves);
+    for (i, m) in old.into_iter().enumerate() {
+        if taken_over.contains(&i) {
+            continue;
+        }
+        let extra = after.remove(&i);
+        moves.push(m);
+        if let Some(extra) = extra {
+            moves.extend(extra);
+        }
+    }
 }
 
 // ---- Applying -----------------------------------------------------------------------------
@@ -711,6 +972,10 @@ pub struct MoveRequest {
     /// Size and modified time from the plan; the file is skipped if either changed.
     pub size: u64,
     pub modified: Option<i64>,
+    /// For a subtitle, `.nfo` or cover: the `from` path of the file it goes with. It only
+    /// moves if that file moved in the same batch, so the two never end up apart.
+    #[serde(default)]
+    pub with: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -845,15 +1110,28 @@ where
             .collect();
     }
     let batch = now_ms();
-    let mut outcomes = Vec::with_capacity(reqs.len());
+    let mut outcomes: Vec<Option<ActionOutcome>> = vec![None; reqs.len()];
     let mut moved: Vec<&Path> = Vec::new();
-    for (i, req) in reqs.iter().enumerate() {
-        on_progress(i, reqs.len(), &req.from);
-        let r =
-            check_movable(req).and_then(|_| move_file(Path::new(&req.from), Path::new(&req.to)));
+    let mut moved_keys: HashSet<String> = HashSet::new();
+    // Files first, then the sidecars that go with them.
+    let mut order: Vec<usize> = (0..reqs.len()).collect();
+    order.sort_by_key(|&i| reqs[i].with.is_some());
+    for (n, &i) in order.iter().enumerate() {
+        let req = &reqs[i];
+        on_progress(n, reqs.len(), &req.from);
+        let main_ok = req
+            .with
+            .as_deref()
+            .is_none_or(|m| moved_keys.contains(&path_key(Path::new(m))));
+        let r = if main_ok {
+            check_movable(req).and_then(|_| move_file(Path::new(&req.from), Path::new(&req.to)))
+        } else {
+            Err("its file was not moved, so this stays next to it".into())
+        };
         let r = match r {
             Ok(how) => {
                 moved.push(Path::new(&req.from));
+                moved_keys.insert(path_key(Path::new(&req.from)));
                 let entry = LogEntry {
                     kind: ActionKind::Move,
                     path: &req.from,
@@ -872,7 +1150,7 @@ where
             }
             Err(e) => Err(e),
         };
-        outcomes.push(ActionOutcome {
+        outcomes[i] = Some(ActionOutcome {
             path: req.from.clone(),
             ok: r.is_ok(),
             error: r.err(),
@@ -882,7 +1160,7 @@ where
     if !remove_empty_in.is_empty() {
         remove_empty_parents(&moved, remove_empty_in);
     }
-    outcomes
+    outcomes.into_iter().flatten().collect()
 }
 
 #[cfg(test)]

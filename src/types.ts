@@ -120,6 +120,8 @@ export interface PlannedMove {
   meta: FileMeta;
   status: PlanStatus;
   renamed: boolean;
+  /** Subtitle, .nfo or cover file: the file it goes with. */
+  sidecarOf?: string | null;
 }
 
 export interface OrganizeOptions {
@@ -130,6 +132,7 @@ export interface OrganizeOptions {
   targetRoot: string;
   templates: Record<string, string>;
   threads: number;
+  moveSidecars: boolean;
 }
 
 export interface OrganizePlan {
@@ -146,6 +149,8 @@ export interface MoveRequest {
   to: string;
   size: number;
   modified: number | null;
+  /** A sidecar's file: it only moves if that file moved. */
+  with: string | null;
 }
 
 export interface ApplyProgress {

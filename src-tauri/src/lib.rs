@@ -12,9 +12,9 @@ use tidyvault_core::cache::CacheStats;
 use tidyvault_core::filters::{ExtensionGroup, EXTENSION_GROUPS};
 use tidyvault_core::history::HistoryBatch;
 use tidyvault_core::organize::{
-    apply_moves, plan_organize as plan_organize_core, MoveRequest, OrganizeOptions, OrganizePlan,
+    apply_moves, plan_organize_cached, MoveRequest, OrganizeOptions, OrganizePlan,
 };
-use tidyvault_core::similar::{find_similar as find_similar_core, SimilarOptions, SimilarResult};
+use tidyvault_core::similar::{find_similar_cached, SimilarOptions, SimilarResult};
 use tidyvault_core::{run_scan, Cache, ScanOptions, ScanResult};
 
 struct AppState {
@@ -78,9 +78,11 @@ async fn plan_organize(
     let guard = ScanGuard(state.scanning.clone());
     state.cancel.store(false, Ordering::SeqCst);
     let cancel = state.cancel.clone();
+    // Without the cache the preview still works, only slower.
+    let mut cache = state.open_cache().ok();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        plan_organize_core(&options, &cancel, |p| {
+        plan_organize_cached(&options, cache.as_mut(), &cancel, |p| {
             let _ = app.emit("organize-progress", p);
         })
         .map_err(|e| e.to_string())
@@ -101,9 +103,10 @@ async fn find_similar(
     let guard = ScanGuard(state.scanning.clone());
     state.cancel.store(false, Ordering::SeqCst);
     let cancel = state.cancel.clone();
+    let mut cache = state.open_cache().ok();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        find_similar_core(&options, &cancel, |p| {
+        find_similar_cached(&options, cache.as_mut(), &cancel, |p| {
             let _ = app.emit("similar-progress", p);
         })
         .map_err(|e| e.to_string())

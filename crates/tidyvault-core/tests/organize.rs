@@ -215,6 +215,7 @@ fn plans_moves_and_undoes() {
             to: m.to.clone(),
             size: m.size,
             modified: m.modified,
+            with: None,
         })
         .collect();
     assert_eq!(reqs.len(), 4);
@@ -286,6 +287,7 @@ fn refuses_changed_files_and_never_overwrites() {
             to: m.to.clone(),
             size: m.size,
             modified: m.modified,
+            with: None,
         })
         .collect();
     let mut cache = Cache::open_in_memory().unwrap();
@@ -324,6 +326,7 @@ fn moves_across_drives_when_available() {
         to: to.to_string_lossy().into(),
         size: meta.len(),
         modified: None,
+        with: None,
     };
     let mut cache = Cache::open_in_memory().unwrap();
     let out = apply_moves(&[req], &[], &mut cache, |_, _, _| {});
@@ -380,4 +383,275 @@ fn rules_fall_back_when_a_value_is_missing() {
     // No series: the EPUB uses its folder name, the PDF in the top folder uses its own.
     assert!(to("stories.epub").ends_with("Ebooks/batch1/Stories of Your Life.epub"));
     assert!(to("scan0001.pdf").ends_with("Ebooks/Downloads/Pattern Recognition.pdf"));
+}
+
+#[test]
+fn subtitles_and_covers_move_with_their_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Downloads");
+    let dst = tmp.path().join("Library");
+    let movie_dir = src.join("Arrival.2016.1080p.BluRay");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(movie_dir.join("Arrival.2016.1080p.BluRay.mkv"), b"movie").unwrap();
+    std::fs::write(movie_dir.join("Arrival.2016.1080p.BluRay.en.srt"), b"subs").unwrap();
+    std::fs::write(movie_dir.join("Arrival.2016.1080p.BluRay.nfo"), b"nfo").unwrap();
+    std::fs::write(movie_dir.join("poster.jpg"), b"jpg").unwrap();
+    std::fs::write(movie_dir.join("readme.txt"), b"not a sidecar").unwrap();
+    // Two books in one folder: each takes only its own cover; folder.jpg stays.
+    let books = src.join("books");
+    std::fs::create_dir_all(&books).unwrap();
+    std::fs::write(books.join("Ted Chiang - Exhalation.pdf"), b"a").unwrap();
+    std::fs::write(books.join("Ted Chiang - Exhalation.jpg"), b"cover a").unwrap();
+    std::fs::write(books.join("Ted Chiang - Exhalation Notes.pdf"), b"b").unwrap();
+    std::fs::write(books.join("Ted Chiang - Exhalation Notes.jpg"), b"cover b").unwrap();
+    std::fs::write(books.join("folder.jpg"), b"folder").unwrap();
+
+    let o = OrganizeOptions {
+        roots: vec![src.clone()],
+        target_root: dst.clone(),
+        templates: templates(),
+        ..Default::default()
+    };
+    let plan = plan_organize(&o, &AtomicBool::new(false), |_| {}).unwrap();
+    let rel = |m: &tidyvault_core::organize::PlannedMove| {
+        Path::new(&m.to)
+            .strip_prefix(&dst)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let to = |name: &str| {
+        let m = plan
+            .moves
+            .iter()
+            .find(|m| m.from.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} not planned: {:?}", plan.moves));
+        (
+            m.status,
+            m.sidecar_of.is_some(),
+            if m.status == PlanStatus::Move {
+                rel(m)
+            } else {
+                String::new()
+            },
+        )
+    };
+    assert_eq!(
+        to("BluRay.en.srt"),
+        (
+            PlanStatus::Move,
+            true,
+            "Movies/Arrival (2016)/Arrival (2016).en.srt".into()
+        )
+    );
+    assert_eq!(
+        to("BluRay.nfo"),
+        (
+            PlanStatus::Move,
+            true,
+            "Movies/Arrival (2016)/Arrival (2016).nfo".into()
+        )
+    );
+    assert_eq!(
+        to("poster.jpg"),
+        (
+            PlanStatus::Move,
+            true,
+            "Movies/Arrival (2016)/poster.jpg".into()
+        )
+    );
+    assert_eq!(to("readme.txt").0, PlanStatus::NoRule);
+    assert_eq!(to("Exhalation.jpg").2, "Ebooks/Ted Chiang/Exhalation.jpg");
+    assert_eq!(
+        to("Exhalation Notes.jpg").2,
+        "Ebooks/Ted Chiang/Exhalation Notes.jpg"
+    );
+    assert!(plan
+        .moves
+        .iter()
+        .all(|m| !m.from.ends_with("folder.jpg") || m.sidecar_of.is_none()));
+    // Each sidecar is listed right after its file.
+    let i = plan
+        .moves
+        .iter()
+        .position(|m| m.from.ends_with(".mkv"))
+        .unwrap();
+    assert!(plan.moves[i + 1].sidecar_of.as_deref() == Some(plan.moves[i].from.as_str()));
+
+    // Turned off: only the movie moves.
+    let off = plan_organize(
+        &OrganizeOptions {
+            move_sidecars: false,
+            ..o.clone()
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert!(off.moves.iter().all(|m| m.sidecar_of.is_none()));
+
+    // Applying moves them, and undo puts everything back and removes the folders it made.
+    let reqs: Vec<MoveRequest> = plan
+        .moves
+        .iter()
+        .filter(|m| m.status == PlanStatus::Move)
+        .map(|m| MoveRequest {
+            from: m.from.clone(),
+            to: m.to.clone(),
+            size: m.size,
+            modified: m.modified,
+            with: m.sidecar_of.clone(),
+        })
+        .collect();
+    let mut cache = Cache::open_in_memory().unwrap();
+    // The destination must be older than the batch to count as existing before it.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let out = apply_moves(&reqs, &[], &mut cache, |_, _, _| {});
+    assert!(out.iter().all(|o| o.ok), "{out:?}");
+    let movie_new = dst.join("Movies/Arrival (2016)");
+    assert!(movie_new.join("Arrival (2016).en.srt").exists());
+    assert!(movie_new.join("poster.jpg").exists());
+    assert!(movie_dir.join("readme.txt").exists());
+    let batch = cache.history(1).unwrap()[0].batch_id;
+    let undone = undo_batch(&mut cache, batch).unwrap();
+    assert!(undone.iter().all(|o| o.ok), "{undone:?}");
+    assert!(movie_dir.join("Arrival.2016.1080p.BluRay.en.srt").exists());
+    assert!(books.join("Ted Chiang - Exhalation.jpg").exists());
+    assert!(dst.exists(), "the destination existed before and stays");
+    if std::fs::metadata(&dst).and_then(|m| m.created()).is_ok() {
+        assert!(
+            !dst.join("Movies").exists(),
+            "folders made by Organize are removed on undo"
+        );
+    }
+}
+
+#[test]
+fn file_information_is_cached_between_previews() {
+    use tidyvault_core::organize::plan_organize_cached;
+    let (_tmp, src, dst) = setup();
+    let mut cache = Cache::open_in_memory().unwrap();
+    let first = plan_organize_cached(
+        &opts(&src, &dst),
+        Some(&mut cache),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let epub = src.join("batch1").join("stories.epub");
+    let m = std::fs::metadata(&epub).unwrap();
+    let mtime = m
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let key = epub.to_str().unwrap();
+    let hit = cache
+        .cached_metadata(&[(key, m.len(), mtime, "ebooks")])
+        .unwrap();
+    assert_eq!(hit[key].title.as_deref(), Some("Stories of Your Life"));
+    // A changed file, or another category, is not served from the cache.
+    assert!(cache
+        .cached_metadata(&[(key, m.len() + 1, mtime, "ebooks")])
+        .unwrap()
+        .is_empty());
+    assert!(cache
+        .cached_metadata(&[(key, m.len(), mtime, "comics")])
+        .unwrap()
+        .is_empty());
+    // The second preview gives the same plan.
+    let second = plan_organize_cached(
+        &opts(&src, &dst),
+        Some(&mut cache),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let paths = |p: &tidyvault_core::organize::OrganizePlan| {
+        p.moves
+            .iter()
+            .map(|m| (m.from.clone(), m.to.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&first), paths(&second));
+    // After moving, the cached information follows the file to its new path.
+    let book = second.moves.iter().find(|m| m.from == key).unwrap();
+    let req = MoveRequest {
+        from: book.from.clone(),
+        to: book.to.clone(),
+        size: book.size,
+        modified: book.modified,
+        with: None,
+    };
+    assert!(apply_moves(&[req], &[], &mut cache, |_, _, _| {})[0].ok);
+    let moved = cache
+        .cached_metadata(&[(book.to.as_str(), m.len(), mtime, "ebooks")])
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+}
+
+#[test]
+fn sidecars_stay_with_their_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Downloads");
+    let dst = tmp.path().join("Library");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("Arrival.2016.mkv"), b"movie").unwrap();
+    std::fs::write(src.join("Arrival.2016.srt"), b"subs").unwrap();
+    // Another item in the folder, even one no rule looks at: poster.jpg is not the movie's.
+    std::fs::write(src.join("Some Book.epub"), b"book").unwrap();
+    std::fs::write(src.join("poster.jpg"), b"jpg").unwrap();
+    let o = OrganizeOptions {
+        roots: vec![src.clone()],
+        target_root: dst.clone(),
+        templates: [(
+            "video".to_string(),
+            "Movies/{title} ({year})/{title} ({year})".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+        extensions: vec!["mkv".into()],
+        ..Default::default()
+    };
+    let plan = plan_organize(&o, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(
+        plan.moves.iter().any(|m| m.from.ends_with(".srt")),
+        "{:?}",
+        plan.moves
+    );
+    assert!(
+        !plan.moves.iter().any(|m| m.from.ends_with("poster.jpg")),
+        "{:?}",
+        plan.moves
+    );
+
+    // The movie changes after the preview, so it is skipped, and its subtitle stays too.
+    let reqs: Vec<MoveRequest> = plan
+        .moves
+        .iter()
+        .filter(|m| m.status == PlanStatus::Move)
+        .map(|m| MoveRequest {
+            from: m.from.clone(),
+            to: m.to.clone(),
+            size: m.size,
+            modified: m.modified,
+            with: m.sidecar_of.clone(),
+        })
+        .collect();
+    std::fs::write(src.join("Arrival.2016.mkv"), b"re-encoded movie").unwrap();
+    let mut cache = Cache::open_in_memory().unwrap();
+    // Sidecar listed first on purpose: files are still handled before their sidecars.
+    let mut reversed = reqs.clone();
+    reversed.reverse();
+    let out = apply_moves(&reversed, &[], &mut cache, |_, _, _| {});
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|o| !o.ok), "{out:?}");
+    assert!(
+        out[0].path.ends_with(".srt"),
+        "outcomes keep the request order"
+    );
+    assert!(src.join("Arrival.2016.srt").exists());
 }
