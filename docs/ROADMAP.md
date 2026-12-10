@@ -5,24 +5,20 @@
 Scan → size groups → partial hash (first + last 64 KiB) → full BLAKE3 hash → duplicate sets.
 Results with preview, Show in Explorer, keep rules and Recycle Bin removal.
 
-## Phase 2 — hard-link merge
+## Phase 2 — hard-link merge + history (done)
 
-Replace a duplicate with a hard link to the kept copy, so every path still works but the data is
-stored once. Hooks already in place:
-
-- `FileEntry.fileId` (volume serial + file index on Windows) identifies files that are already
-  linked, so a rescan after merging does not report them as waste, and `wastedBytes` counts
-  physical copies only.
-- New action goes in `crates/tidyvault-core/src/actions.rs` next to `recycle_duplicates`, reusing
-  `check_removable`. Plan: create the link under a temporary name in the same folder, then rename over the
-  duplicate, so a failure never leaves a missing file. Hard links only work within one NTFS volume:
-  the UI must disable merge for sets that span drives.
-- An undo log (SQLite table `actions`) recording every change.
+- `actions::hardlink_duplicates` replaces each duplicate with a hard link to its kept copy:
+  link under a temporary name in the same folder, then rename over the duplicate. Refused for
+  different volumes, network drives, or files changed since the scan.
+- Every recycle/merge is logged in the `actions` table (schema v3), grouped by batch.
+  `actions::undo_batch` restores recycled files from the Recycle Bin (`trash::os_limited`) and
+  turns links back into separate copies.
 
 ## Phase 3 — organize
 
 Rule-based moves/renames such as `Ebooks/{Author}/{Title}.{ext}` or `Movies/{Year}/`. Always
-shown as a preview (old path → new path) before anything moves, with the same undo log. Needs
+shown as a preview (old path → new path) before anything moves, logged in the same `actions`
+table (new kind `move`) so it can be undone. Needs
 metadata readers (EPUB OPF, PDF info, ID3/MP4 tags, video container info), stored in a new
 `metadata` table keyed like `files`.
 

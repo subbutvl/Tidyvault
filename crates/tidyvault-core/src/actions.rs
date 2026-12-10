@@ -1,7 +1,9 @@
-//! File operations on scan results. Phase 1 only sends files to the Recycle Bin;
-//! hard-link merge and move/organize will be added here as separate actions.
+//! File operations on scan results: send to Recycle Bin, replace with a hard link, and undo.
+//! Every successful change is recorded in the action history (see `history.rs`).
 
 use crate::cache::Cache;
+use crate::fileid::file_identity;
+use crate::history::{ActionKind, HistoryItem, LogEntry};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -66,15 +68,26 @@ pub fn check_removable(req: &RemoveRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Send duplicates to the Recycle Bin (Trash on other platforms). Never deletes permanently.
-pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: Option<&mut Cache>) -> Vec<ActionOutcome> {
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Run `op` on every request, then forget changed paths in the cache and log the batch.
+fn run_batch(
+    reqs: &[RemoveRequest],
+    kind: ActionKind,
+    cache: Option<&mut Cache>,
+    mut op: impl FnMut(&RemoveRequest) -> Result<bool, String>,
+) -> Vec<ActionOutcome> {
     let mut outcomes = Vec::with_capacity(reqs.len());
-    let mut removed = Vec::new();
+    let mut changed: Vec<&RemoveRequest> = Vec::new();
     for req in reqs {
-        let r =
-            check_removable(req).and_then(|_| trash::delete(&req.path).map_err(|e| e.to_string()));
-        if r.is_ok() {
-            removed.push(req.path.clone());
+        let r = check_removable(req).and_then(|_| op(req));
+        if let Ok(true) = r {
+            changed.push(req);
         }
         outcomes.push(ActionOutcome {
             path: req.path.clone(),
@@ -83,7 +96,177 @@ pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: Option<&mut Cache>) -> 
         });
     }
     if let Some(c) = cache {
-        let _ = c.forget(&removed);
+        let paths: Vec<String> = changed.iter().map(|r| r.path.clone()).collect();
+        let _ = c.forget(&paths);
+        let entries: Vec<LogEntry> = changed
+            .iter()
+            .map(|r| LogEntry {
+                kind,
+                path: &r.path,
+                other_path: Some(&r.keep_path),
+                size: r.size,
+            })
+            .collect();
+        if !entries.is_empty() {
+            let ts = now_ms();
+            let _ = c.log_actions(ts, ts, &entries);
+        }
     }
     outcomes
+}
+
+/// Send duplicates to the Recycle Bin (Trash on other platforms). Never deletes permanently.
+pub fn recycle_duplicates(reqs: &[RemoveRequest], cache: Option<&mut Cache>) -> Vec<ActionOutcome> {
+    run_batch(reqs, ActionKind::Recycle, cache, |req| {
+        trash::delete(&req.path)
+            .map(|_| true)
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Replace each duplicate with a hard link to its kept copy: every path keeps working, but
+/// the data is stored once. Only possible when both paths are on the same NTFS volume.
+pub fn hardlink_duplicates(
+    reqs: &[RemoveRequest],
+    cache: Option<&mut Cache>,
+) -> Vec<ActionOutcome> {
+    run_batch(reqs, ActionKind::Hardlink, cache, |req| {
+        let (path, keep) = (Path::new(&req.path), Path::new(&req.keep_path));
+        let (Some(a), Some(b)) = (file_identity(path), file_identity(keep)) else {
+            return Err("cannot read file identity".into());
+        };
+        if a == b {
+            return Ok(false); // already the same data
+        }
+        if volume_of(&a) != volume_of(&b) {
+            return Err(
+                "on a different drive than the kept copy; hard links only work within one drive"
+                    .into(),
+            );
+        }
+        replace_with_link(keep, path).map(|_| true)
+    })
+}
+
+fn volume_of(id: &str) -> &str {
+    id.split(':').next().unwrap_or(id)
+}
+
+/// A temporary name in the same folder as `path`, so a rename over `path` is atomic.
+fn temp_sibling(path: &Path) -> Result<std::path::PathBuf, String> {
+    let dir = path.parent().ok_or("file has no parent folder")?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    Ok(dir.join(format!(
+        ".{name}.tidyvault-{}-{}.tmp",
+        std::process::id(),
+        now_ms()
+    )))
+}
+
+/// Link `keep` to a temporary name next to `path`, then rename it over `path`. If anything
+/// fails, `path` is left untouched.
+fn replace_with_link(keep: &Path, path: &Path) -> Result<(), String> {
+    let tmp = temp_sibling(path)?;
+    std::fs::hard_link(keep, &tmp).map_err(|e| format!("could not create hard link: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "could not replace the file (is it read-only or open?): {e}"
+        ));
+    }
+    Ok(())
+}
+
+/// Give `path` its own copy of the data again (reverses a hard-link merge).
+fn unlink_copy(path: &Path) -> Result<(), String> {
+    let tmp = temp_sibling(path)?;
+    if let Err(e) = std::fs::copy(path, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "could not copy the data back (is the disk full?): {e}"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not replace the link: {e}"));
+    }
+    Ok(())
+}
+
+fn undo_item(item: &HistoryItem) -> Result<(), String> {
+    let path = Path::new(&item.path);
+    match item.kind {
+        ActionKind::Hardlink => {
+            let other = item
+                .other_path
+                .as_deref()
+                .ok_or("history entry has no kept copy")?;
+            match (file_identity(path), file_identity(Path::new(other))) {
+                (Some(a), Some(b)) if a == b => unlink_copy(path),
+                (Some(_), Some(_)) => Ok(()), // already separate copies
+                _ => Err("the file or its kept copy no longer exists".into()),
+            }
+        }
+        ActionKind::Recycle => {
+            if path.exists() {
+                return Err("a file already exists at the original location".into());
+            }
+            restore_from_trash(path)
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+fn restore_from_trash(path: &Path) -> Result<(), String> {
+    let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+    let newest = items
+        .into_iter()
+        .filter(|i| i.original_path() == path)
+        .max_by_key(|i| i.time_deleted)
+        .ok_or("not found in the Recycle Bin (it may have been emptied)")?;
+    trash::os_limited::restore_all([newest]).map_err(|e| e.to_string())
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+)))]
+fn restore_from_trash(_path: &Path) -> Result<(), String> {
+    Err(
+        "restore it from the Trash by hand (automatic restore is not supported on this system)"
+            .into(),
+    )
+}
+
+/// Undo every not-yet-undone change in a batch. Items that cannot be undone are reported.
+pub fn undo_batch(cache: &mut Cache, batch_id: i64) -> Result<Vec<ActionOutcome>, String> {
+    let items = cache.batch_items(batch_id).map_err(|e| e.to_string())?;
+    let mut outcomes = Vec::new();
+    let mut done = Vec::new();
+    for item in items.iter().filter(|i| !i.undone) {
+        let r = undo_item(item);
+        if r.is_ok() {
+            done.push(item.id);
+        }
+        outcomes.push(ActionOutcome {
+            path: item.path.clone(),
+            ok: r.is_ok(),
+            error: r.err(),
+        });
+    }
+    cache.mark_undone(&done).map_err(|e| e.to_string())?;
+    Ok(outcomes)
 }

@@ -277,3 +277,85 @@ fn library_files_respect_hidden_filter() {
     o.include_hidden = true;
     assert_eq!(scan(&o, &mut cache).groups.len(), 1);
 }
+
+mod merge_and_undo {
+    use super::*;
+    use tidyvault_core::actions::{hardlink_duplicates, undo_batch};
+    use tidyvault_core::fileid::file_identity;
+
+    fn req(path: &Path, keep: &Path) -> RemoveRequest {
+        RemoveRequest {
+            path: path.to_string_lossy().into(),
+            keep_path: keep.to_string_lossy().into(),
+            size: fs::metadata(path).unwrap().len(),
+            modified: None,
+            keep_modified: None,
+        }
+    }
+
+    #[test]
+    fn hardlink_merge_then_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let a = write(&r.join("x/a.pdf"), b"identical bytes");
+        let b = write(&r.join("y/b.pdf"), b"identical bytes");
+        let mut cache = Cache::open_in_memory().unwrap();
+        assert_eq!(scan(&opts(r), &mut cache).groups.len(), 1);
+
+        let out = hardlink_duplicates(&[req(&a, &b)], Some(&mut cache));
+        assert!(out[0].ok, "{out:?}");
+        assert_eq!(file_identity(&a), file_identity(&b));
+        assert_eq!(fs::read(&a).unwrap(), b"identical bytes");
+        assert!(
+            scan(&opts(r), &mut cache).groups.is_empty(),
+            "linked copies are not waste"
+        );
+        // No temp files left behind.
+        assert_eq!(fs::read_dir(r.join("x")).unwrap().count(), 1);
+
+        // Linking again is a no-op and is not logged.
+        assert!(hardlink_duplicates(&[req(&a, &b)], Some(&mut cache))[0].ok);
+        let history = cache.history(10).unwrap();
+        assert_eq!(history.len(), 1);
+
+        let undone = undo_batch(&mut cache, history[0].batch_id).unwrap();
+        assert!(undone[0].ok, "{undone:?}");
+        assert_ne!(file_identity(&a), file_identity(&b));
+        assert_eq!(fs::read(&a).unwrap(), b"identical bytes");
+        assert!(cache.history(10).unwrap()[0].items[0].undone);
+        // Undoing twice does nothing.
+        assert!(undo_batch(&mut cache, history[0].batch_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn hardlink_refuses_when_kept_copy_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let a = write(&d.path().join("a.pdf"), b"same");
+        let b = write(&d.path().join("b.pdf"), b"same");
+        let mut r = req(&a, &b);
+        r.keep_modified = Some(1);
+        let out = hardlink_duplicates(&[r], None);
+        assert!(!out[0].ok);
+        assert_ne!(file_identity(&a), file_identity(&b));
+    }
+
+    #[test]
+    fn recycle_then_undo_restores_the_file() {
+        // Use a folder in the home directory so the user's Trash is on the same filesystem.
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let d = tempfile::tempdir_in(home).unwrap();
+        let a = write(&d.path().join("a.pdf"), b"restore me");
+        let b = write(&d.path().join("b.pdf"), b"restore me");
+        let mut cache = Cache::open_in_memory().unwrap();
+        assert!(recycle_duplicates(&[req(&a, &b)], Some(&mut cache))[0].ok);
+        assert!(!a.exists());
+        let batch = cache.history(1).unwrap()[0].batch_id;
+        let out = undo_batch(&mut cache, batch).unwrap();
+        assert!(out[0].ok, "{out:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"restore me");
+    }
+}

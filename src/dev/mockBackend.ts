@@ -2,7 +2,7 @@
 // browser (no Rust build needed). Never loaded inside the real app.
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
-import type { DuplicateGroup, FileEntry, Progress, ScanResult } from "../types";
+import type { DuplicateGroup, FileEntry, HistoryBatch, Progress, RemoveRequest, ScanResult } from "../types";
 
 const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 1);
@@ -66,6 +66,18 @@ const result: ScanResult = {
   errorCount: 1,
 };
 
+const history: HistoryBatch[] = [];
+let nextId = 1;
+
+function logBatch(kind: "recycle" | "hardlink", requests: RemoveRequest[]) {
+  const ts = Date.now();
+  history.unshift({
+    batchId: ts,
+    ts,
+    items: requests.map((r) => ({ id: nextId++, kind, path: r.path, otherPath: r.keepPath, size: r.size, undone: false })),
+  });
+}
+
 export function installMockBackend() {
   mockConvertFileSrc("windows");
   mockIPC(
@@ -101,7 +113,19 @@ export function installMockBackend() {
           return structuredClone(result);
         }
         case "recycle_files":
-          return (args as { requests: { path: string }[] }).requests.map((r) => ({ path: r.path, ok: true, error: null }));
+        case "link_files": {
+          const requests = (args as { requests: RemoveRequest[] }).requests;
+          logBatch(cmd === "recycle_files" ? "recycle" : "hardlink", requests);
+          return requests.map((r) => ({ path: r.path, ok: true, error: null }));
+        }
+        case "list_history":
+          return structuredClone(history);
+        case "undo_batch": {
+          const b = history.find((h) => h.batchId === (args as { batchId: number }).batchId);
+          const items = b?.items.filter((i) => !i.undone) ?? [];
+          items.forEach((i) => (i.undone = true));
+          return items.map((i) => ({ path: i.path, ok: true, error: null }));
+        }
         default:
           return null;
       }

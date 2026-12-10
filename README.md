@@ -3,9 +3,9 @@
 A Windows desktop app for finding duplicate files in a large media collection (ebooks, audiobooks,
 comics, movies) and moving the extra copies to the Recycle Bin. Built with Tauri 2 (Rust) and React.
 
-**Phase 1 (this version):** exact-duplicate detection, previews, Show in Explorer, auto-select rules,
-and Recycle Bin removal. Hard-link merging, organize/rename rules and "similar file" matching are
-planned next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+**Done:** exact-duplicate detection, previews, Show in Explorer, auto-select rules, Recycle Bin
+removal (phase 1), plus hard-link merge and History & undo (phase 2). Organize/rename rules and
+"similar file" matching are planned next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ![Results view](docs/screenshot-results.png)
 
@@ -28,6 +28,12 @@ planned next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 - **Move to Recycle Bin only.** Nothing is ever deleted permanently. Right before each file is
   removed, the app checks that it has not changed since the scan and that the copy being kept still
   exists. Files on network drives are refused, because Windows has no Recycle Bin for them.
+- **Replace with hard links** (merge): each duplicate path keeps working, but all of them point to
+  one copy of the data, so the space is freed without breaking any folder layout. Works when the
+  copies are on the same NTFS drive; others are skipped and listed. The swap is atomic: a link is
+  made under a temporary name and renamed over the duplicate, so a failure never leaves a gap.
+- **History & undo:** every recycle and merge is logged. Undo restores recycled files from the
+  Recycle Bin and turns hard links back into separate copies.
 - Hard links are recognised, so paths that already share the same data are not counted as wasted space.
 
 ## Running it on Windows

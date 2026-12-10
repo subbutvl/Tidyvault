@@ -11,10 +11,10 @@ pub type Result<T> = rusqlite::Result<T>;
 /// (path, size, mtime, partial hash, full hash) to store after hashing.
 pub type HashRow = (String, u64, i64, Option<String>, Option<String>);
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 pub struct Cache {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// A file row needed for library comparison.
@@ -69,6 +69,22 @@ impl Cache {
             // v2: remember whether a file was found in a hidden location, so later batches
             // that exclude hidden files don't pull it back in from the library.
             conn.execute_batch("ALTER TABLE files ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if version < 3 {
+            // v3: history of every change made to files, used for undo.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS actions (
+                    id         INTEGER PRIMARY KEY,
+                    batch_id   INTEGER NOT NULL,
+                    ts         INTEGER NOT NULL,
+                    kind       TEXT NOT NULL,
+                    path       TEXT NOT NULL,
+                    other_path TEXT,
+                    size       INTEGER NOT NULL,
+                    undone     INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS actions_batch ON actions(batch_id);",
+            )?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -191,6 +207,7 @@ impl Cache {
         )
     }
 
+    /// Forget remembered files and hashes. The action history is kept so undo still works.
     pub fn clear(&mut self) -> Result<()> {
         self.conn.execute_batch("DELETE FROM files; VACUUM;")
     }
@@ -230,6 +247,22 @@ mod tests {
         assert_eq!(c.hashes("a", 10, 2).unwrap(), (None, None));
         // Lookup with stale mtime finds nothing.
         assert_eq!(c.hashes("b", 10, 99).unwrap(), (None, None));
+    }
+
+    #[test]
+    fn migrates_a_version_1_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+                                 partial_hash TEXT, full_hash TEXT, seen_at INTEGER NOT NULL);
+             INSERT INTO files VALUES ('old', 10, 1, 'p', 'f', 0);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let mut c = Cache::init(conn).unwrap();
+        assert_eq!(c.hashes("old", 10, 1).unwrap().1.as_deref(), Some("f"));
+        assert!(!c.files_with_sizes(&[10]).unwrap()[0].hidden);
+        assert!(c.history(5).unwrap().is_empty());
     }
 
     #[test]
