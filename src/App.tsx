@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api";
 import { HistoryView } from "./components/HistoryView";
+import { OrganizeView } from "./components/OrganizeView";
 import { PreviewPane } from "./components/PreviewPane";
 import { ProgressView } from "./components/ProgressView";
 import { Results } from "./components/Results";
@@ -18,7 +19,7 @@ import {
 } from "./lib/selection";
 import type { DuplicateGroup, ExtensionGroup, Progress, RemoveRequest, ScanResult } from "./types";
 
-type View = "setup" | "scanning" | "results" | "history";
+type View = "setup" | "scanning" | "results" | "history" | "organize";
 
 interface Confirming {
   mode: "recycle" | "link";
@@ -63,6 +64,7 @@ export default function App() {
   const [confirming, setConfirming] = useState<Confirming | null>(null);
   const [backView, setBackView] = useState<View>("setup");
   const [busy, setBusy] = useState(false);
+  const [organizeOpened, setOrganizeOpened] = useState(false);
 
   useEffect(() => {
     api.extensionGroups().then(setExtGroups).catch((e) => setScanError(String(e)));
@@ -154,14 +156,36 @@ export default function App() {
         <h1>
           <span className="logo">▣</span> Tidyvault
         </h1>
-        <span className="hint">Find duplicate files and send the extras to the Recycle Bin</span>
+        <span className="hint">Find duplicates and organize your collection</span>
         <span className="spacer" />
+        {view !== "organize" && view !== "scanning" && view !== "history" && (
+          <button
+            onClick={() => {
+              setBackView(view);
+              setOrganizeOpened(true);
+              setView("organize");
+            }}
+          >
+            Organize files
+          </button>
+        )}
         {view !== "history" && view !== "scanning" && <button onClick={openHistory}>History &amp; undo</button>}
       </header>
 
       {view === "history" && (
         <main className="main narrow">
           <HistoryView onBack={() => setView(backView)} />
+        </main>
+      )}
+
+      {/* Kept mounted while History is open, so a preview is not lost. */}
+      {organizeOpened && (
+        <main className="main narrow wide" style={view === "organize" ? undefined : { display: "none" }}>
+          <OrganizeView
+            groups={extGroups}
+            onBack={() => setView(backView === "organize" ? "setup" : backView)}
+            onOpenHistory={openHistory}
+          />
         </main>
       )}
 

@@ -68,7 +68,7 @@ pub fn check_removable(req: &RemoveRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -122,7 +122,7 @@ fn run_batch(
 }
 
 /// True if both files have exactly the same bytes (stops at the first difference).
-fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub(crate) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
     if fa.metadata()?.len() != fb.metadata()?.len() {
@@ -183,7 +183,7 @@ fn volume_of(id: &str) -> &str {
 }
 
 /// A temporary name in the same folder as `path`, so a rename over `path` is atomic.
-fn temp_sibling(path: &Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn temp_sibling(path: &Path) -> Result<std::path::PathBuf, String> {
     let dir = path.parent().ok_or("file has no parent folder")?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     Ok(dir.join(format!(
@@ -263,6 +263,25 @@ fn undo_item(item: &HistoryItem) -> Result<(), String> {
                 return Err("a file already exists at the original location".into());
             }
             restore_from_trash(path, item.ts)
+        }
+        ActionKind::Move => {
+            let moved_to = Path::new(
+                item.other_path
+                    .as_deref()
+                    .ok_or("history entry has no new location")?,
+            );
+            let meta = std::fs::metadata(moved_to)
+                .map_err(|_| format!("the file is no longer at {}", moved_to.display()))?;
+            if !meta.is_file() || meta.len() != item.size {
+                return Err(format!(
+                    "the file at {} has changed since it was moved",
+                    moved_to.display()
+                ));
+            }
+            if path.symlink_metadata().is_ok() {
+                return Err("a file already exists at the original location".into());
+            }
+            crate::organize::move_file(moved_to, path).map(|_| ())
         }
     }
 }

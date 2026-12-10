@@ -193,6 +193,15 @@ impl Cache {
         tx.commit()
     }
 
+    /// A file was moved or renamed on the same drive: keep its hashes under the new path.
+    pub fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE OR REPLACE files SET path = ?2 WHERE path = ?1",
+            params![from, to],
+        )?;
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<CacheStats> {
         self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size), 0), COUNT(full_hash) FROM files",

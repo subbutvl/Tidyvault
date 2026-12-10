@@ -14,13 +14,24 @@ Results with preview, Show in Explorer, keep rules and Recycle Bin removal.
   `actions::undo_batch` restores recycled files from the Recycle Bin (`trash::os_limited`) and
   turns links back into separate copies.
 
-## Phase 3 — organize
+## Phase 3 — organize (done)
 
-Rule-based moves/renames such as `Ebooks/{Author}/{Title}.{ext}` or `Movies/{Year}/`. Always
-shown as a preview (old path → new path) before anything moves, logged in the same `actions`
-table (new kind `move`) so it can be undone. Needs
-metadata readers (EPUB OPF, PDF info, ID3/MP4 tags, video container info), stored in a new
-`metadata` table keyed like `files`.
+Rule-based moves/renames, one rule per file type, e.g. `Ebooks/{author}/{title}` (the extension is
+added automatically). `organize::plan_organize` walks the folders, reads metadata in parallel and
+works out every new path without touching the disk; `organize::apply_moves` moves the ticked files
+and logs each one in the `actions` table as kind `move`, so `undo_batch` can move a batch back.
+
+- Metadata (`metadata.rs`): EPUB OPF (title, creator, date, Calibre / EPUB 3 series),
+  `ComicInfo.xml` in CBZ, the PDF Info dictionary (found in the head/tail of the file or through a
+  classic xref table) or XMP, and audio tags through `lofty`. File-name parsing fills every gap.
+  Metadata is read on each preview; it is not cached yet.
+- Moves never overwrite: `fileid::rename_no_replace` (MoveFileExW without REPLACE_EXISTING).
+  Across drives: copy to a temporary name, compare byte by byte, rename into place, then delete
+  the source.
+- Clashes get ` (2)`, ` (3)`… A file that is already where its rule (or its numbered name) puts it
+  is reported as in place, so organizing twice changes nothing.
+- Later: move sidecar files (`.srt`, `.nfo`, covers) with the main file; MKV/MP4 container titles;
+  cache metadata in a `metadata` table; remove folders emptied by an undo.
 
 ## Phase 4 — similar files
 

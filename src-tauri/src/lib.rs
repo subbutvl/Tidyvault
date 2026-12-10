@@ -11,6 +11,9 @@ use tidyvault_core::actions::{
 use tidyvault_core::cache::CacheStats;
 use tidyvault_core::filters::{ExtensionGroup, EXTENSION_GROUPS};
 use tidyvault_core::history::HistoryBatch;
+use tidyvault_core::organize::{
+    apply_moves, plan_organize as plan_organize_core, MoveRequest, OrganizeOptions, OrganizePlan,
+};
 use tidyvault_core::{run_scan, Cache, ScanOptions, ScanResult};
 
 struct AppState {
@@ -60,6 +63,71 @@ async fn start_scan(
     })
     .await
     .map_err(|e| format!("Scan stopped unexpectedly: {e}"))?
+}
+
+#[tauri::command]
+async fn plan_organize(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    options: OrganizeOptions,
+) -> Result<OrganizePlan, String> {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err("A scan is already running".into());
+    }
+    let guard = ScanGuard(state.scanning.clone());
+    state.cancel.store(false, Ordering::SeqCst);
+    let cancel = state.cancel.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        plan_organize_core(&options, &cancel, |p| {
+            let _ = app.emit("organize-progress", p);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Preview stopped unexpectedly: {e}"))?
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyProgress {
+    done: usize,
+    total: usize,
+    current_path: String,
+}
+
+#[tauri::command]
+async fn apply_organize(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    requests: Vec<MoveRequest>,
+    remove_empty_in: Vec<PathBuf>,
+) -> Result<Vec<ActionOutcome>, String> {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err("Wait for the scan to finish first".into());
+    }
+    let guard = ScanGuard(state.scanning.clone());
+    let mut cache = state.open_cache()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        apply_moves(
+            &requests,
+            &remove_empty_in,
+            &mut cache,
+            |done, total, path| {
+                let _ = app.emit(
+                    "organize-apply-progress",
+                    ApplyProgress {
+                        done,
+                        total,
+                        current_path: path.to_string(),
+                    },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -152,6 +220,8 @@ pub fn run() {
             extension_groups,
             start_scan,
             cancel_scan,
+            plan_organize,
+            apply_organize,
             recycle_files,
             link_files,
             list_history,

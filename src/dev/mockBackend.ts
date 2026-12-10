@@ -2,7 +2,19 @@
 // browser (no Rust build needed). Never loaded inside the real app.
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
-import type { DuplicateGroup, FileEntry, HistoryBatch, Progress, RemoveRequest, ScanResult } from "../types";
+import type {
+  DuplicateGroup,
+  FileEntry,
+  FileMeta,
+  HistoryBatch,
+  MoveRequest,
+  OrganizeOptions,
+  OrganizePlan,
+  PlannedMove,
+  Progress,
+  RemoveRequest,
+  ScanResult,
+} from "../types";
 
 const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 1);
@@ -78,6 +90,48 @@ function logBatch(kind: "recycle" | "hardlink", requests: RemoveRequest[]) {
   });
 }
 
+function mockPlan(opts: OrganizeOptions): OrganizePlan {
+  const root = opts.targetRoot.replace(/\\+$/, "");
+  const meta = (m: Partial<FileMeta>, source: FileMeta["source"] = "tags"): FileMeta => ({
+    title: null,
+    author: null,
+    series: null,
+    number: null,
+    year: null,
+    source,
+    ...m,
+  });
+  const row = (
+    from: string,
+    rel: string | null,
+    category: string,
+    m: FileMeta,
+    extra: Partial<PlannedMove> = {},
+  ): PlannedMove => ({
+    from,
+    to: rel ? `${root}\\${rel}` : from,
+    size: 40 * MB,
+    modified: now - 30 * DAY,
+    category,
+    meta: m,
+    status: rel ? "move" : "noRule",
+    renamed: false,
+    ...extra,
+  });
+  const moves: PlannedMove[] = [
+    row("D:\\Downloads\\stories-of-your-life.epub", "Ebooks\\Ted Chiang\\Stories of Your Life and Others.epub", "ebooks", meta({ title: "Stories of Your Life and Others", author: "Ted Chiang", year: 2002 })),
+    row("D:\\Downloads\\scan0001.pdf", "Ebooks\\William Gibson\\Pattern Recognition.pdf", "ebooks", meta({ title: "Pattern Recognition", author: "William Gibson" })),
+    row("D:\\Downloads\\Frank Herbert - Dune Messiah (1969).pdf", "Ebooks\\Frank Herbert\\Dune Messiah.pdf", "ebooks", meta({ title: "Dune Messiah", author: "Frank Herbert", year: 1969 }, "name")),
+    row("D:\\Downloads\\Arrival.2016.1080p.BluRay.x264.mkv", "Movies\\Arrival (2016)\\Arrival (2016) (2).mkv", "video", meta({ title: "Arrival", year: 2016 }, "name"), { renamed: true, size: 4300 * MB }),
+    row("D:\\Downloads\\Saga 012 (2013) (Digital).cbr", "Comics\\Saga\\Saga 012.cbr", "comics", meta({ series: "Saga", number: "012", year: 2013 }, "name")),
+    row("D:\\Downloads\\old\\Saga Vol. 01.cbz", "Comics\\Saga\\Saga Vol 01.cbz", "comics", meta({ series: "Saga", number: "Vol 01", author: "Brian K. Vaughan" })),
+    row("D:\\Downloads\\Dune\\Dune - Part 01.mp3", "Audiobooks\\Frank Herbert\\Dune\\Dune - Part 01.mp3", "audio", meta({ title: "Dune", author: "Frank Herbert", year: 2007 })),
+    row(`${root}\\Ebooks\\Ted Chiang\\Exhalation.epub`, null, "ebooks", meta({ title: "Exhalation", author: "Ted Chiang" }), { status: "inPlace" }),
+    row("D:\\Downloads\\readme.txt", null, "other", meta({}, "name")),
+  ];
+  return { moves, filesFound: moves.length, cancelled: false, elapsedMs: 2_300, errors: [], errorCount: 0 };
+}
+
 export function installMockBackend() {
   mockConvertFileSrc("windows");
   mockIPC(
@@ -117,6 +171,40 @@ export function installMockBackend() {
           const requests = (args as { requests: RemoveRequest[] }).requests;
           logBatch(cmd === "recycle_files" ? "recycle" : "hardlink", requests);
           return requests.map((r) => ({ path: r.path, ok: true, error: null }));
+        }
+        case "plan_organize": {
+          const opts = (args as { options: OrganizeOptions }).options;
+          for (const phase of ["walking", "indexing", "grouping"] as const) {
+            for (let i = 1; i <= 4; i++) {
+              await emit("organize-progress", {
+                phase,
+                filesFound: 9,
+                done: i * 2,
+                total: phase === "indexing" ? 9 : 0,
+                bytesDone: 0,
+                bytesTotal: 0,
+                currentPath: "D:\\Downloads\\stories-of-your-life.epub",
+              } satisfies Progress);
+              await new Promise((r) => setTimeout(r, 100));
+            }
+          }
+          return mockPlan(opts);
+        }
+        case "apply_organize": {
+          const requests = (args as { requests: MoveRequest[] }).requests;
+          const ts = Date.now();
+          history.unshift({
+            batchId: ts,
+            ts,
+            items: requests.map((r) => ({ id: nextId++, ts, kind: "move", path: r.from, otherPath: r.to, size: r.size, undone: false })),
+          });
+          for (let i = 0; i <= requests.length; i++) {
+            await emit("organize-apply-progress", { done: i, total: requests.length, currentPath: requests[i]?.from ?? "" });
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          return requests.map((r, i) =>
+            i === 2 ? { path: r.from, ok: false, error: "file changed since the preview; preview again first" } : { path: r.from, ok: true, error: null },
+          );
         }
         case "list_history":
           return structuredClone(history);
