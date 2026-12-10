@@ -81,7 +81,7 @@ export interface CacheStats {
   hashedFiles: number;
 }
 
-export type ActionKind = "recycle" | "hardlink";
+export type ActionKind = "recycle" | "hardlink" | "move";
 
 export interface HistoryItem {
   id: number;
@@ -97,4 +97,58 @@ export interface HistoryBatch {
   batchId: number;
   ts: number;
   items: HistoryItem[];
+}
+
+export type PlanStatus = "move" | "inPlace" | "noRule";
+
+export interface FileMeta {
+  title: string | null;
+  author: string | null;
+  series: string | null;
+  number: string | null;
+  year: number | null;
+  source: "tags" | "name";
+}
+
+export interface PlannedMove {
+  from: string;
+  to: string;
+  size: number;
+  modified: number | null;
+  category: string;
+  meta: FileMeta;
+  status: PlanStatus;
+  renamed: boolean;
+}
+
+export interface OrganizeOptions {
+  roots: string[];
+  recursive: boolean;
+  extensions: string[];
+  includeHidden: boolean;
+  targetRoot: string;
+  templates: Record<string, string>;
+  threads: number;
+}
+
+export interface OrganizePlan {
+  moves: PlannedMove[];
+  filesFound: number;
+  cancelled: boolean;
+  elapsedMs: number;
+  errors: string[];
+  errorCount: number;
+}
+
+export interface MoveRequest {
+  from: string;
+  to: string;
+  size: number;
+  modified: number | null;
+}
+
+export interface ApplyProgress {
+  done: number;
+  total: number;
+  currentPath: string;
 }

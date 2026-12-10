@@ -1,4 +1,4 @@
-//! Log of every change Tidyvault makes to files (recycle, hard-link merge), grouped into
+//! Log of every change Tidyvault makes to files (recycle, hard-link merge, organize moves), grouped into
 //! batches (one click = one batch), so a batch can be reviewed and undone later.
 
 use crate::cache::{Cache, Result};
@@ -13,6 +13,8 @@ pub enum ActionKind {
     Recycle,
     /// `path` was replaced by a hard link to `other_path`.
     Hardlink,
+    /// `path` (the original location) was moved to `other_path` by Organize.
+    Move,
 }
 
 impl ActionKind {
@@ -20,12 +22,14 @@ impl ActionKind {
         match self {
             ActionKind::Recycle => "recycle",
             ActionKind::Hardlink => "hardlink",
+            ActionKind::Move => "move",
         }
     }
     fn parse(s: &str) -> Option<Self> {
         match s {
             "recycle" => Some(ActionKind::Recycle),
             "hardlink" => Some(ActionKind::Hardlink),
+            "move" => Some(ActionKind::Move),
             _ => None,
         }
     }

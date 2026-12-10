@@ -1,11 +1,13 @@
 # Tidyvault
 
 A Windows desktop app for finding duplicate files in a large media collection (ebooks, audiobooks,
-comics, movies) and moving the extra copies to the Recycle Bin. Built with Tauri 2 (Rust) and React.
+comics, movies), moving the extra copies to the Recycle Bin, and organizing what is left into a tidy
+folder structure. Built with Tauri 2 (Rust) and React.
 
 **Done:** exact-duplicate detection, previews, Show in Explorer, auto-select rules, Recycle Bin
-removal (phase 1), plus hard-link merge and History & undo (phase 2). Organize/rename rules and
-"similar file" matching are planned next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+removal (phase 1), hard-link merge and History & undo (phase 2), and **Organize**: rule-based
+move/rename with a full preview (phase 3). "Similar file" matching is planned next (see
+[docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ![Results view](docs/screenshot-results.png)
 
@@ -35,6 +37,22 @@ removal (phase 1), plus hard-link merge and History & undo (phase 2). Organize/r
 - **History & undo:** every recycle and merge is logged. Undo restores recycled files from the
   Recycle Bin and turns hard links back into separate copies.
 - Hard links are recognised, so paths that already share the same data are not counted as wasted space.
+- **Organize files:** move and rename files into a folder structure built from rules such as
+  `Ebooks/{author}/{title}`, `Comics/{series}/{series} {number}` or
+  `Movies/{title} ({year})/{title} ({year})`, one rule per file type (presets included).
+  - Names come from each file's own information where it is cheap to read: EPUB title/author/date
+    and Calibre series, `ComicInfo.xml` in CBZ files, the PDF Info dictionary or XMP, and audio tags
+    (MP3, M4B/M4A, FLAC, OGG…). Anything missing is guessed from the file name
+    (`Arrival.2016.1080p.BluRay.mkv` → `Arrival (2016)`, `Author - Title.epub`, `Saga 012 (2013).cbr`).
+  - **Preview first:** every file is listed as *now → will be*, with tick boxes, a filter, and a
+    tag on names that came from the file's own information. Nothing moves until you confirm.
+  - **Never overwrites:** if a name is taken (by an existing file or another file in the batch),
+    a number is added (`Title (2).epub`). Each file is checked again right before it moves and is
+    skipped if it changed since the preview.
+  - Within one drive a move is an instant rename. To another drive, each file is copied, compared
+    byte by byte, and only then is the original removed.
+  - Optionally removes the folders left empty (only inside the folders you chose).
+  - Every move is logged in **History & undo**, so a whole batch can be moved back.
 
 ## Running it on Windows
 
@@ -92,12 +110,14 @@ The app itself is `target\release\tidyvault.exe`.
 ## Project layout
 
 ```
-crates/tidyvault-core/   Rust library: walking, hashing, SQLite cache, grouping, Recycle Bin.
+crates/tidyvault-core/   Rust library: walking, hashing, SQLite cache, grouping, Recycle Bin,
+                         metadata readers and organize rules (metadata.rs, organize.rs).
                          No GUI code, fully unit-tested (`cargo test -p tidyvault-core`).
 src-tauri/               Tauri app: thin commands over the core crate.
   src/platform.rs        The only OS-specific code in the app (Explorer, default app).
 src/                     React UI (TypeScript).
   lib/selection.ts       Keep rules and selection safety logic (tested with Vitest).
+  lib/organize.ts        Organize rule presets and preview helpers (tested with Vitest).
   dev/mockBackend.ts     Fake backend so the UI runs in a normal browser with `npm run dev`.
 ```
 

@@ -589,3 +589,90 @@ select {
   color: var(--muted);
   padding: 30px;
 }
+
+/* ---- Organize ---------------------------------------------------------------------- */
+.main.narrow.wide {
+  max-width: 1180px;
+}
+.organize-preview {
+  height: 100%;
+}
+.rules {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rule {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr) 130px;
+  gap: 10px;
+  align-items: center;
+}
+.rule input[type="text"] {
+  width: 100%;
+  font-size: 13px;
+}
+.rule.off input[type="text"] {
+  opacity: 0.55;
+}
+.placeholders {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 4px 16px;
+  margin: 0 0 12px;
+  font-size: 12px;
+}
+.placeholders div {
+  display: flex;
+  gap: 8px;
+}
+.placeholders dt {
+  min-width: 120px;
+  color: var(--accent);
+}
+.placeholders dd {
+  margin: 0;
+  color: var(--muted);
+}
+table.plan {
+  width: 100%;
+  border-collapse: collapse;
+  padding: 0;
+  table-layout: fixed;
+}
+table.plan th {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+table.plan th:nth-child(1),
+table.plan th:nth-child(4) {
+  width: 36px;
+}
+table.plan td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+table.plan tr.unticked td {
+  opacity: 0.5;
+}
+table.plan tr.still td {
+  opacity: 0.7;
+}
+.organize-preview .toolbar input[type="search"] {
+  flex: 1;
+  min-width: 180px;
+}
+table.plan td:first-child,
+table.plan td:last-child {
+  text-overflow: clip;
+  overflow: visible;
+  padding: 5px 8px;
+}

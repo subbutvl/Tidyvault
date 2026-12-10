@@ -1,0 +1,336 @@
+//! End-to-end tests for Organize: read real EPUB / PDF / CBZ files, plan, move, undo.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use tidyvault_core::actions::undo_batch;
+use tidyvault_core::metadata::{read_metadata, MetaSource};
+use tidyvault_core::organize::{
+    apply_moves, plan_organize, MoveRequest, OrganizeOptions, PlanStatus,
+};
+use tidyvault_core::Cache;
+
+fn write_zip(path: &Path, files: &[(&str, &str)]) {
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, body) in files {
+        zip.start_file(*name, opts).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn write_epub(path: &Path, title: &str, author: &str) {
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>{title}</dc:title><dc:creator opf:role="aut">{author}</dc:creator>
+          <dc:date>2002-06-01</dc:date>
+        </metadata></package>"#
+    );
+    write_zip(
+        path,
+        &[
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            ("OEBPS/content.opf", &opf),
+        ],
+    );
+}
+
+/// A small but valid PDF whose Info object sits in the middle of the file, so it can only be
+/// found through the xref table (not in the first 256 KB or the last 64 KB).
+fn write_pdf(path: &Path, title: &str, author: &str) {
+    let mut out: Vec<u8> = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let pad = |n: usize| -> Vec<u8> {
+        let body = "0".repeat(n);
+        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes()
+    };
+    // 1: catalog, 2: pages, 3: big padding stream, 4: info, 5: more padding
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines << /Title (Chapter One) >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+        pad(300 * 1024),
+        format!("<< /Title ({title}) /Author ({author}) /Producer (test) >>").into_bytes(),
+        pad(100 * 1024),
+    ];
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in &offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    std::fs::write(path, out).unwrap();
+}
+
+fn templates() -> BTreeMap<String, String> {
+    [
+        ("ebooks", "Ebooks/{author}/{title}"),
+        ("comics", "Comics/{series}/{series} {number}"),
+        ("video", "Movies/{title} ({year})/{title} ({year})"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect()
+}
+
+#[test]
+fn reads_embedded_information() {
+    let dir = tempfile::tempdir().unwrap();
+    let epub = dir.path().join("whatever.epub");
+    write_epub(&epub, "Stories of Your Life &amp; Others", "Ted Chiang");
+    let m = read_metadata(&epub, "ebooks");
+    assert_eq!(m.title.as_deref(), Some("Stories of Your Life & Others"));
+    assert_eq!(m.author.as_deref(), Some("Ted Chiang"));
+    assert_eq!(m.year, Some(2002));
+    assert_eq!(m.source, MetaSource::Tags);
+
+    let pdf = dir.path().join("scan0001.pdf");
+    write_pdf(&pdf, "Pattern Recognition", "William Gibson");
+    let m = read_metadata(&pdf, "ebooks");
+    assert_eq!(m.title.as_deref(), Some("Pattern Recognition"));
+    assert_eq!(m.author.as_deref(), Some("William Gibson"));
+
+    let cbz = dir.path().join("saga1.cbz");
+    write_zip(
+        &cbz,
+        &[
+            ("page001.jpg", "x"),
+            ("ComicInfo.xml", "<ComicInfo><Series>Saga</Series><Number>1</Number><Year>2012</Year><Writer>Brian K. Vaughan</Writer></ComicInfo>"),
+        ],
+    );
+    let m = read_metadata(&cbz, "comics");
+    assert_eq!(m.series.as_deref(), Some("Saga"));
+    assert_eq!(m.number.as_deref(), Some("1"));
+    assert_eq!(m.year, Some(2012));
+
+    // Not a real archive: falls back to the file name without failing.
+    let broken = dir.path().join("Ted Chiang - Exhalation.epub");
+    std::fs::write(&broken, b"not a zip").unwrap();
+    let m = read_metadata(&broken, "ebooks");
+    assert_eq!(m.author.as_deref(), Some("Ted Chiang"));
+    assert_eq!(m.title.as_deref(), Some("Exhalation"));
+    assert_eq!(m.source, MetaSource::Name);
+}
+
+fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Downloads");
+    let dst = tmp.path().join("Library");
+    std::fs::create_dir_all(src.join("batch1")).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    write_epub(
+        &src.join("batch1").join("stories.epub"),
+        "Stories of Your Life",
+        "Ted Chiang",
+    );
+    write_pdf(
+        &src.join("scan0001.pdf"),
+        "Pattern Recognition",
+        "William Gibson",
+    );
+    std::fs::write(src.join("Arrival.2016.1080p.BluRay.mkv"), b"movie-bytes").unwrap();
+    std::fs::write(src.join("Saga 001 (2012).cbr"), b"comic-bytes").unwrap();
+    std::fs::write(src.join("notes.txt"), b"keep me").unwrap();
+    // Something already sits where the movie would go.
+    let taken = dst.join("Movies").join("Arrival (2016)");
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join("Arrival (2016).mkv"), b"other movie").unwrap();
+    (tmp, src, dst)
+}
+
+fn opts(src: &Path, dst: &Path) -> OrganizeOptions {
+    OrganizeOptions {
+        roots: vec![src.to_path_buf()],
+        target_root: dst.to_path_buf(),
+        templates: templates(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn plans_moves_and_undoes() {
+    let (_tmp, src, dst) = setup();
+    let plan = plan_organize(&opts(&src, &dst), &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(plan.files_found, 5);
+    let to = |name: &str| {
+        plan.moves
+            .iter()
+            .find(|m| m.from.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} not planned"))
+    };
+    assert_eq!(
+        PathBuf::from(&to("stories.epub").to),
+        dst.join("Ebooks")
+            .join("Ted Chiang")
+            .join("Stories of Your Life.epub")
+    );
+    assert_eq!(
+        PathBuf::from(&to("scan0001.pdf").to),
+        dst.join("Ebooks")
+            .join("William Gibson")
+            .join("Pattern Recognition.pdf")
+    );
+    let movie = to("Arrival.2016.1080p.BluRay.mkv");
+    assert!(movie.renamed);
+    assert_eq!(
+        PathBuf::from(&movie.to),
+        dst.join("Movies")
+            .join("Arrival (2016)")
+            .join("Arrival (2016) (2).mkv")
+    );
+    assert_eq!(
+        PathBuf::from(&to("Saga 001 (2012).cbr").to),
+        dst.join("Comics").join("Saga").join("Saga 001.cbr")
+    );
+    assert_eq!(to("notes.txt").status, PlanStatus::NoRule);
+
+    // Nothing has been touched yet.
+    assert!(src.join("batch1").join("stories.epub").exists());
+
+    let reqs: Vec<MoveRequest> = plan
+        .moves
+        .iter()
+        .filter(|m| m.status == PlanStatus::Move)
+        .map(|m| MoveRequest {
+            from: m.from.clone(),
+            to: m.to.clone(),
+            size: m.size,
+            modified: m.modified,
+        })
+        .collect();
+    assert_eq!(reqs.len(), 4);
+    let mut cache = Cache::open_in_memory().unwrap();
+    let out = apply_moves(&reqs, std::slice::from_ref(&src), &mut cache, |_, _, _| {});
+    assert!(out.iter().all(|o| o.ok), "{out:?}");
+    for r in &reqs {
+        assert!(!Path::new(&r.from).exists());
+        assert!(Path::new(&r.to).exists());
+    }
+    // The emptied subfolder is removed, the scanned folder itself is kept.
+    assert!(!src.join("batch1").exists());
+    assert!(src.exists() && src.join("notes.txt").exists());
+    // The existing file was not touched.
+    assert_eq!(
+        std::fs::read(
+            dst.join("Movies")
+                .join("Arrival (2016)")
+                .join("Arrival (2016).mkv")
+        )
+        .unwrap(),
+        b"other movie"
+    );
+
+    // Organizing the library again: everything is already in place.
+    let again = plan_organize(&opts(&dst, &dst), &AtomicBool::new(false), |_| {}).unwrap();
+    let moving: Vec<_> = again
+        .moves
+        .iter()
+        .filter(|m| m.status == PlanStatus::Move)
+        .map(|m| m.from.clone())
+        .collect();
+    assert!(moving.is_empty(), "{moving:?}");
+
+    // Undo puts every file back.
+    let h = cache.history(10).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].items.len(), 4);
+    let undone = undo_batch(&mut cache, h[0].batch_id).unwrap();
+    assert!(undone.iter().all(|o| o.ok), "{undone:?}");
+    for r in &reqs {
+        assert!(Path::new(&r.from).exists());
+        assert!(!Path::new(&r.to).exists());
+    }
+}
+
+#[test]
+fn refuses_changed_files_and_never_overwrites() {
+    let (_tmp, src, dst) = setup();
+    let plan = plan_organize(&opts(&src, &dst), &AtomicBool::new(false), |_| {}).unwrap();
+    let pdf = plan
+        .moves
+        .iter()
+        .find(|m| m.from.ends_with("scan0001.pdf"))
+        .unwrap();
+    let epub = plan
+        .moves
+        .iter()
+        .find(|m| m.from.ends_with("stories.epub"))
+        .unwrap();
+    // The PDF changes after the preview; something appears at the EPUB's new path.
+    std::fs::write(&pdf.from, b"edited").unwrap();
+    std::fs::create_dir_all(Path::new(&epub.to).parent().unwrap()).unwrap();
+    std::fs::write(&epub.to, b"newcomer").unwrap();
+    let reqs: Vec<MoveRequest> = [pdf, epub]
+        .iter()
+        .map(|m| MoveRequest {
+            from: m.from.clone(),
+            to: m.to.clone(),
+            size: m.size,
+            modified: m.modified,
+        })
+        .collect();
+    let mut cache = Cache::open_in_memory().unwrap();
+    let out = apply_moves(&reqs, &[], &mut cache, |_, _, _| {});
+    assert!(out.iter().all(|o| !o.ok), "{out:?}");
+    assert_eq!(std::fs::read(&epub.to).unwrap(), b"newcomer");
+    assert!(Path::new(&pdf.from).exists() && Path::new(&epub.from).exists());
+    assert!(cache.history(10).unwrap().is_empty());
+}
+
+#[test]
+fn rejects_bad_rules() {
+    let (_tmp, src, dst) = setup();
+    let mut o = opts(&src, &dst);
+    o.templates
+        .insert("ebooks".into(), "{autor}/{title}".into());
+    let err = plan_organize(&o, &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(err.to_string().contains("autor"), "{err}");
+}
+
+/// Moves between two drives copy, verify, then remove the original. Runs only when
+/// `TIDYVAULT_OTHER_DRIVE_DIR` names a folder on a different drive than the temp folder.
+#[test]
+fn moves_across_drives_when_available() {
+    let Ok(other) = std::env::var("TIDYVAULT_OTHER_DRIVE_DIR") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let far = tempfile::tempdir_in(other).unwrap();
+    let from = tmp.path().join("a.bin");
+    std::fs::write(&from, vec![7u8; 3 << 20]).unwrap();
+    let meta = std::fs::metadata(&from).unwrap();
+    let to = far.path().join("sub").join("a.bin");
+    let req = MoveRequest {
+        from: from.to_string_lossy().into(),
+        to: to.to_string_lossy().into(),
+        size: meta.len(),
+        modified: None,
+    };
+    let mut cache = Cache::open_in_memory().unwrap();
+    let out = apply_moves(&[req], &[], &mut cache, |_, _, _| {});
+    assert!(out[0].ok, "{out:?}");
+    assert!(!from.exists());
+    assert_eq!(std::fs::read(&to).unwrap().len(), 3 << 20);
+    let b = cache.history(1).unwrap()[0].batch_id;
+    assert!(undo_batch(&mut cache, b).unwrap()[0].ok);
+    assert!(from.exists() && !to.exists());
+}
